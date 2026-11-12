@@ -3024,6 +3024,7 @@ class NasberryTests(unittest.TestCase):
             nasberrypi.menu()
         setup.assert_called_once_with()
 
+    @mock.patch.dict(os.environ, {"TERM": "dumb"})
     def test_keyboard_interrupt_restores_tty_navigation_mode(self):
         stdin = self.FakeTTY("")
         output = self.FakeOutput(tty=True)
@@ -3045,6 +3046,7 @@ class NasberryTests(unittest.TestCase):
         setattrs.assert_called_once_with(7, nasberrypi.termios.TCSAFLUSH, ["original"])
         self.assertEqual(output.writes, ["\033[?1049h", "\033[?25l", "\033[?25h", "\033[?1049l"])
 
+    @mock.patch.dict(os.environ, {"TERM": "dumb"})
     def test_unexpected_exception_restores_tty_navigation_mode(self):
         stdin = self.FakeTTY("")
         output = self.FakeOutput(tty=True)
@@ -3085,6 +3087,7 @@ class NasberryTests(unittest.TestCase):
         self.assertEqual(output.writes, ["\033[?1049h", "\033[?1049l"])
         self.assertFalse(terminal.alternate_active)
 
+    @mock.patch.dict(os.environ, {"TERM": "dumb"})
     def test_dashboard_terminal_hides_and_restores_cursor_in_tty_context(self):
         stdin = self.FakeTTY(tty=True)
         output = self.FakeOutput(tty=True)
@@ -3136,6 +3139,7 @@ class NasberryTests(unittest.TestCase):
         getattrs.assert_not_called()
         setcbreak.assert_not_called()
 
+    @mock.patch.dict(os.environ, {"TERM": "dumb"})
     def test_dashboard_terminal_context_restores_states_after_exception(self):
         stdin = self.FakeTTY(tty=True)
         output = self.FakeOutput(tty=True)
@@ -3151,6 +3155,7 @@ class NasberryTests(unittest.TestCase):
         self.assertFalse(terminal.cursor_hidden)
         self.assertEqual(output.writes, ["\033[?1049h", "\033[?25l", "\033[?25h", "\033[?1049l"])
 
+    @mock.patch.dict(os.environ, {"TERM": "dumb"})
     def test_dashboard_terminal_enter_failure_leaves_alternate_screen(self):
         stdin = self.FakeTTY(tty=True)
         output = self.FakeOutput(tty=True)
@@ -3188,6 +3193,154 @@ class NasberryTests(unittest.TestCase):
         self.assertFalse(terminal.navigation_active)
         self.assertFalse(terminal.alternate_active)
         self.assertEqual(output.writes, ["\033[?1049h", "\033[?1049l"])
+
+    @mock.patch.dict(os.environ, {"TERM": "xterm-256color"})
+    def test_dashboard_terminal_sets_and_restores_title_once(self):
+        output = self.FakeOutput()
+        with mock.patch.object(nasberrypi.termios, "tcgetattr", return_value=["original"]), \
+             mock.patch.object(nasberrypi.tty, "setcbreak"), \
+             mock.patch.object(nasberrypi.termios, "tcsetattr"):
+            terminal = nasberrypi.DashboardTerminal(self.FakeTTY(), output)
+            with terminal:
+                terminal.set_dashboard_title()
+                self.assertTrue(terminal.title_saved)
+            terminal.close()
+        self.assertEqual(output.writes, [
+            "\033[?1049h", "\033[22;0t", "\033]0;NasberryPi\007", "\033[?25l",
+            "\033[?25h", "\033[?1049l", "\033[23;0t",
+        ])
+        self.assertFalse(terminal.title_saved)
+
+    @mock.patch.dict(os.environ, {"TERM": "xterm"})
+    def test_dashboard_terminal_non_interactive_streams_do_not_change_title(self):
+        for input_tty, output_tty in ((False, False), (True, False), (False, True)):
+            with self.subTest(input_tty=input_tty, output_tty=output_tty), \
+                 mock.patch.object(nasberrypi.termios, "tcgetattr", return_value=["original"]), \
+                 mock.patch.object(nasberrypi.tty, "setcbreak"), \
+                 mock.patch.object(nasberrypi.termios, "tcsetattr"):
+                output = self.FakeOutput(tty=output_tty)
+                with nasberrypi.DashboardTerminal(self.FakeTTY(tty=input_tty), output):
+                    pass
+                self.assertEqual(output.writes, [])
+
+    @mock.patch.dict(os.environ, {"TERM": "dumb"})
+    def test_dashboard_terminal_dumb_terminal_does_not_change_title(self):
+        output = self.FakeOutput()
+        with mock.patch.object(nasberrypi.termios, "tcgetattr", return_value=["original"]), \
+             mock.patch.object(nasberrypi.tty, "setcbreak"), \
+             mock.patch.object(nasberrypi.termios, "tcsetattr"):
+            with nasberrypi.DashboardTerminal(self.FakeTTY(), output):
+                pass
+        self.assertEqual(output.writes, ["\033[?1049h", "\033[?25l", "\033[?25h", "\033[?1049l"])
+
+    @mock.patch.dict(os.environ, {"TERM": "xterm"})
+    def test_dashboard_terminal_partial_entry_failure_restores_title(self):
+        for error in (OSError("cbreak failed"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__), \
+                 mock.patch.object(nasberrypi.termios, "tcgetattr", return_value=["original"]), \
+                 mock.patch.object(nasberrypi.tty, "setcbreak", side_effect=error):
+                output = self.FakeOutput()
+                terminal = nasberrypi.DashboardTerminal(self.FakeTTY(), output)
+                with self.assertRaises(type(error)) as raised:
+                    with terminal:
+                        pass
+                self.assertIs(raised.exception, error)
+                self.assertIn("\033]0;NasberryPi\007", output.writes)
+                self.assertEqual(output.writes[-3:], ["\033[?25h", "\033[?1049l", "\033[23;0t"])
+                self.assertFalse(terminal.title_saved)
+
+    @mock.patch.dict(os.environ, {"TERM": "xterm"})
+    def test_dashboard_terminal_execution_failure_restores_title(self):
+        output = self.FakeOutput()
+        with mock.patch.object(nasberrypi.termios, "tcgetattr", return_value=["original"]), \
+             mock.patch.object(nasberrypi.tty, "setcbreak"), \
+             mock.patch.object(nasberrypi.termios, "tcsetattr") as setattrs:
+            terminal = nasberrypi.DashboardTerminal(self.FakeTTY(), output)
+            with self.assertRaisesRegex(RuntimeError, "dashboard failed"):
+                with terminal:
+                    raise RuntimeError("dashboard failed")
+        setattrs.assert_called_once()
+        self.assertEqual(output.writes[-1], "\033[23;0t")
+        self.assertFalse(terminal.title_saved)
+
+    @mock.patch.dict(os.environ, {"TERM": "xterm"})
+    def test_dashboard_terminal_title_restore_failure_does_not_break_cleanup(self):
+        class RestoreFailOutput(self.FakeOutput):
+            def write(self, value):
+                super().write(value)
+                if value == "\033[23;0t":
+                    raise OSError("title restore failed")
+
+        output = RestoreFailOutput()
+        with mock.patch.object(nasberrypi.termios, "tcgetattr", return_value=["original"]), \
+             mock.patch.object(nasberrypi.tty, "setcbreak"), \
+             mock.patch.object(nasberrypi.termios, "tcsetattr") as setattrs:
+            terminal = nasberrypi.DashboardTerminal(self.FakeTTY(), output)
+            with terminal:
+                pass
+            terminal.close()
+        setattrs.assert_called_once()
+        self.assertIn("\033[?25h", output.writes)
+        self.assertIn("\033[?1049l", output.writes)
+        self.assertEqual(output.writes.count("\033[23;0t"), 1)
+        self.assertFalse(terminal.title_saved)
+
+    @mock.patch.dict(os.environ, {"TERM": "xterm"})
+    def test_dashboard_terminal_input_restore_failure_still_restores_title(self):
+        output = self.FakeOutput()
+        with mock.patch.object(nasberrypi.termios, "tcgetattr", return_value=["original"]), \
+             mock.patch.object(nasberrypi.tty, "setcbreak"), \
+             mock.patch.object(nasberrypi.termios, "tcsetattr", side_effect=OSError("input restore failed")):
+            terminal = nasberrypi.DashboardTerminal(self.FakeTTY(), output)
+            with self.assertRaisesRegex(OSError, "input restore failed"):
+                with terminal:
+                    pass
+        self.assertEqual(output.writes[-3:], ["\033[?25h", "\033[?1049l", "\033[23;0t"])
+
+    @mock.patch.dict(os.environ, {"TERM": "xterm"})
+    def test_dashboard_terminal_title_setup_failure_is_best_effort(self):
+        class TitleFailOutput(self.FakeOutput):
+            def write(self, value):
+                super().write(value)
+                if value == "\033]0;NasberryPi\007":
+                    raise OSError("title setup failed")
+
+        output = TitleFailOutput()
+        with mock.patch.object(nasberrypi.termios, "tcgetattr", return_value=["original"]), \
+             mock.patch.object(nasberrypi.tty, "setcbreak") as setcbreak, \
+             mock.patch.object(nasberrypi.termios, "tcsetattr"):
+            with nasberrypi.DashboardTerminal(self.FakeTTY(), output):
+                pass
+        setcbreak.assert_called_once()
+        self.assertEqual(output.writes[-1], "\033[23;0t")
+
+    def test_explicit_cli_commands_do_not_create_dashboard_terminal(self):
+        commands = [
+            ["status"], ["doctor"], ["online"], ["offline"], ["storage"],
+            ["mount"], ["unmount"], ["repair-samba"], ["shares"],
+            ["safe-mode", "--yes"], ["setup"], ["lock"], ["--version"],
+        ]
+        targets = (
+            "status", "doctor", "start_share", "stop_share", "storage_info",
+            "mount_storage", "unmount_storage", "repair_samba_share", "manage_shares",
+            "enforce_boot_safety", "setup", "panic_lock",
+        )
+        for arguments in commands:
+            with self.subTest(arguments=arguments), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(sys, "argv", ["nasberry", *arguments]))
+                stack.enter_context(mock.patch.object(nasberrypi, "require_valid_config", return_value=True))
+                stack.enter_context(mock.patch.object(nasberrypi, "protected", side_effect=lambda action: action()))
+                terminal = stack.enter_context(mock.patch.object(nasberrypi, "DashboardTerminal"))
+                stack.enter_context(mock.patch("builtins.print"))
+                for target in targets:
+                    stack.enter_context(mock.patch.object(nasberrypi, target, return_value=True))
+                if arguments == ["--version"]:
+                    with self.assertRaises(SystemExit) as exited:
+                        nasberrypi.main()
+                    self.assertEqual(exited.exception.code, 0)
+                else:
+                    self.assertTrue(nasberrypi.main())
+                terminal.assert_not_called()
 
     def test_print_shares_empty_list_does_not_reload_or_invent_public(self):
         with mock.patch.object(nasberrypi, "load_shares") as load_shares, \

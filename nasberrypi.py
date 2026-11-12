@@ -2293,6 +2293,28 @@ class DashboardTerminal:
         self.navigation_active = False
         self.alternate_active = False
         self.cursor_hidden = False
+        self.title_enabled = self.alternate_enabled and os.environ.get("TERM", "dumb") != "dumb"
+        self.title_saved = False
+
+    def set_dashboard_title(self):
+        if self.title_enabled and not self.title_saved:
+            try:
+                self.output_stream.write("\033[22;0t")
+                self.title_saved = True
+                self.output_stream.write("\033]0;NasberryPi\007")
+                self.output_stream.flush()
+            except Exception:
+                pass  # Optional terminal metadata must not prevent dashboard use.
+
+    def restore_title(self):
+        if self.title_saved:
+            try:
+                self.output_stream.write("\033[23;0t")
+                self.output_stream.flush()
+            except Exception:
+                pass
+            finally:
+                self.title_saved = False
 
     def enable_navigation_mode(self):
         if self.input_tty and not self.navigation_active:
@@ -2350,6 +2372,7 @@ class DashboardTerminal:
             lambda: self.restore_normal_mode(flush_input=flush_input, suppress_errors=suppress_errors),
             lambda: self.show_cursor(suppress_errors=suppress_errors),
             lambda: self.leave_alternate_screen(suppress_errors=suppress_errors),
+            self.restore_title,
         ):
             try:
                 cleanup()
@@ -2362,10 +2385,11 @@ class DashboardTerminal:
     def __enter__(self):
         try:
             self.enter_alternate_screen()
+            self.set_dashboard_title()
             self.hide_cursor()
             self.enable_navigation_mode()
             return self
-        except Exception:
+        except BaseException:
             self.close(flush_input=True, suppress_errors=True)
             raise
 
