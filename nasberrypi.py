@@ -29,6 +29,7 @@ import tty
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 APP_VERSION = "0.4.0"
 DASHBOARD_STATUS_TTL = 1.0
@@ -285,11 +286,12 @@ def configuration_check():
     return False, detail, fix
 
 
-def run(cmd, timeout=30):
+def run(cmd, timeout=30, *, log_failure=True):
     try:
         return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        log(f"Command failed: {exc}")
+        if log_failure:
+            log(f"Command failed: {exc}")
         return subprocess.CompletedProcess(cmd, 1, "", str(exc))
 
 
@@ -339,37 +341,101 @@ def save_config():
         raise
 
 
-def lsblk_devices():
+class StorageProbeError(Exception):
+    pass
+
+
+STORAGE_RECHECK = "Retry status or doctor; do not disconnect until verified."
+MENU_STORAGE_UNKNOWN = "Storage      ✖ unknown"
+
+
+def terminal_safe_detail(text):
+    return "".join(character if character.isprintable() else "?" for character in text[:160])
+
+
+def lsblk_devices(*, check_nas_mount=False):
     if not command_exists("lsblk"):
-        return []
-    result = run(["lsblk", "--json", "--paths", "--fs", "--output", "NAME,PATH,LABEL,UUID,MOUNTPOINTS,RM,TYPE,FSTYPE,SIZE"])
-    if result.returncode != 0:
-        return []
+        raise StorageProbeError("lsblk is unavailable")
     try:
-        tree = json.loads(result.stdout).get("blockdevices", [])
-    except json.JSONDecodeError:
-        return []
+        result = run(
+            ["lsblk", "--json", "--paths", "--fs", "--output", "NAME,PATH,LABEL,UUID,MOUNTPOINTS,RM,TYPE,FSTYPE,SIZE"],
+            log_failure=False,
+        )
+    except UnicodeError as exc:
+        raise StorageProbeError("lsblk output could not be decoded") from exc
+    if result.returncode != 0:
+        raise StorageProbeError("lsblk could not complete the storage scan")
+    try:
+        data = json.loads(result.stdout)
+    except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
+        raise StorageProbeError("lsblk returned invalid JSON") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("blockdevices"), list):
+        raise StorageProbeError("lsblk did not return a valid blockdevices list")
 
     devices = []
+    occupants = {}
+    protected_paths = set()
+
     def walk(items, parent_removable=False):
         for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+                raise StorageProbeError("lsblk returned an invalid device record")
+            for key in ("path", "name", "fstype", "label", "uuid"):
+                if item.get(key) is not None and not isinstance(item[key], str):
+                    raise StorageProbeError("lsblk returned invalid device metadata")
+            children = item.get("children", [])
+            if not isinstance(children, list):
+                raise StorageProbeError("lsblk returned invalid child devices")
             removable = bool(item.get("rm")) or parent_removable
-            item["removable"] = removable
             path = item.get("path") or item.get("name") or ""
             filesystem = (item.get("fstype") or "").lower()
+            points = item.get("mountpoints")
+            if isinstance(points, list):
+                for point in points:
+                    if isinstance(point, str) and os.path.isabs(point) and not has_control_character(point):
+                        occupants.setdefault(os.path.realpath(point), set()).add(os.path.realpath(path))
             if (
-                item.get("type") in {"part", "disk"}
+                item["type"] in {"part", "disk"}
                 and filesystem not in {"", "swap"}
                 and not path.startswith("/dev/zram")
-                and not any(
-                    point in {"/", "/boot", "/boot/firmware", "/home"}
-                    for point in (item.get("mountpoints") or [])
-                    if point
-                )
             ):
-                devices.append(item)
-            walk(item.get("children") or [], removable)
-    walk(tree)
+                if not os.path.isabs(path) or not path.isprintable() or not filesystem.isprintable() or not filesystem.strip():
+                    raise StorageProbeError("lsblk returned invalid device identity or filesystem")
+                if not isinstance(points, list) or any(
+                    point is not None and (
+                        not isinstance(point, str) or not os.path.isabs(point) or not point.isprintable()
+                    ) for point in points
+                ):
+                    raise StorageProbeError("lsblk did not report valid device mountpoints")
+                resolved_points = [os.path.realpath(point) for point in points if point is not None]
+                if len(resolved_points) != len(set(resolved_points)):
+                    raise StorageProbeError("lsblk reported duplicate device mountpoints")
+                if any(
+                    point in {"/", "/boot", "/boot/firmware", "/home"}
+                    or os.path.realpath(point) in {"/", "/boot", "/boot/firmware", "/home"}
+                    for point in points if point is not None
+                ):
+                    protected_paths.add(os.path.realpath(path))
+                else:
+                    devices.append({**item, "removable": removable})
+            walk(children, removable)
+
+    try:
+        walk(data["blockdevices"])
+    except (OSError, ValueError, RecursionError) as exc:
+        raise StorageProbeError("lsblk device evidence could not be resolved") from exc
+    devices = [
+        device for device in devices
+        if os.path.realpath(device.get("path") or device["name"]) not in protected_paths
+    ]
+    for device in devices:
+        for point in device["mountpoints"]:
+            if point is not None and len(occupants.get(os.path.realpath(point), ())) != 1:
+                raise StorageProbeError("lsblk reported conflicting mount occupants")
+    if check_nas_mount and os.path.realpath(MOUNT_POINT) in occupants:
+        eligible_paths = {os.path.realpath(device.get("path") or device["name"]) for device in devices}
+        if not occupants[os.path.realpath(MOUNT_POINT)] <= eligible_paths:
+            raise StorageProbeError("Nasberry mount point is occupied by unverified storage")
     return devices
 
 
@@ -387,26 +453,60 @@ def detect_storage_devices():
     return sorted(lsblk_devices(), key=candidate_score, reverse=True)
 
 
-def device_mount_points(device_path=None):
-    target = os.path.realpath(device_path or DEVICE)
-    for device in lsblk_devices():
-        if os.path.realpath(device.get("path") or device.get("name") or "") == target:
-            return [point for point in (device.get("mountpoints") or []) if point]
-    return []
+def configured_storage_device(device_path=None, *, expected_uuid=None):
+    target_path = device_path or DEVICE
+    devices = lsblk_devices(check_nas_mount=True)
+    target = os.path.realpath(target_path)
+    matches = [
+        device for device in devices
+        if os.path.realpath(device.get("path") or device.get("name") or "") == target
+    ]
+    if len(matches) != 1:
+        if is_mounted():
+            raise StorageProbeError("Nasberry mount point is occupied by unverified storage")
+        raise StorageProbeError(
+            "configured storage device was not detected as eligible" if not matches
+            else "configured storage device is ambiguous"
+        )
+    device = matches[0]
+    mounted_at_nas = device_mounted_at_nas(device)
+    path_mounted = is_mounted()
+    if mounted_at_nas and not path_mounted:
+        raise StorageProbeError("lsblk and mount-point check disagree about the Nasberry mount")
+    if not mounted_at_nas and (
+        path_mounted or any(other is not device and device_mounted_at_nas(other) for other in devices)
+    ):
+        raise StorageProbeError("Nasberry mount point is occupied by unverified storage")
+    uuid = expected_uuid
+    if target_path.startswith("/dev/disk/by-uuid/"):
+        uuid = os.path.basename(target_path)
+    if uuid and (device.get("uuid") != uuid or sum(item.get("uuid") == uuid for item in devices) != 1):
+        raise StorageProbeError("configured storage UUID is unverified or ambiguous")
+    return device
 
 
-def storage_filesystem():
-    target = os.path.realpath(DEVICE)
-    device = next((item for item in lsblk_devices() if os.path.realpath(item.get("path") or "") == target), None)
-    return (device.get("fstype") or "").lower() if device else ""
+def device_mount_points(device_path=None, *, device=None):
+    if device is None:
+        device = configured_storage_device(device_path)
+    return [point for point in device["mountpoints"] if point is not None]
 
 
-def filesystem_uses_mount_permissions():
-    return storage_filesystem() in {"exfat", "fat", "msdos", "ntfs", "ntfs3", "fuseblk", "vfat"}
+def storage_filesystem(device=None):
+    if device is None:
+        device = configured_storage_device()
+    return device["fstype"].lower()
 
 
-def storage_mount_options():
-    if not filesystem_uses_mount_permissions():
+def filesystem_uses_mount_permissions(device=None):
+    filesystem = storage_filesystem() if device is None else storage_filesystem(device)
+    return filesystem in {"exfat", "fat", "msdos", "ntfs", "ntfs3", "fuseblk", "vfat"}
+
+
+def storage_mount_options(device=None):
+    uses_mount_permissions = (
+        filesystem_uses_mount_permissions() if device is None else filesystem_uses_mount_permissions(device)
+    )
+    if not uses_mount_permissions:
         return []
     if not SHARE_USER:
         return None
@@ -420,35 +520,63 @@ def storage_mount_options():
 def is_mounted():
     return os.path.ismount(MOUNT_POINT)
 
-def device_mounted_at_nas():
+
+def device_mounted_at_nas(device=None):
     configured = os.path.realpath(MOUNT_POINT)
-    return any(os.path.realpath(point) == configured for point in device_mount_points())
+    return any(os.path.realpath(point) == configured for point in device_mount_points(device=device))
 
-def active_mount_point():
-    mounts = device_mount_points()
-    if not mounts:
-        return ""
 
-    for point in mounts:
-        if os.path.realpath(point) == os.path.realpath(MOUNT_POINT):
-            return point
+def active_mount_point(device=None):
+    mounts = device_mount_points(device=device)
+    configured = os.path.realpath(MOUNT_POINT)
+    return next((point for point in mounts if os.path.realpath(point) == configured), mounts[0] if mounts else "")
 
-    return mounts[0]
 
-def storage_mount_state():
-    mount_point = active_mount_point()
+def storage_mount_state(device=None):
+    mount_point = active_mount_point(device)
     if not mount_point:
         return "safely_unmounted"
     if os.path.realpath(mount_point) == os.path.realpath(MOUNT_POINT):
         return "mounted_nas"
     return "mounted_elsewhere"
 
-def storage_mount_state_label():
+
+def storage_mount_state_label(device=None):
     return {
         "safely_unmounted": "safely unmounted",
         "mounted_nas": "mounted in NAS mode",
         "mounted_elsewhere": "mounted elsewhere",
-    }[storage_mount_state()]
+    }[storage_mount_state(device)]
+
+
+def recheck_storage(previous, expected_mounts=None):
+    current = configured_storage_device()
+    identity_fields = ("path", "name", "uuid", "fstype")
+    if any(current.get(field) != previous.get(field) for field in identity_fields):
+        raise StorageProbeError("configured storage identity changed during the operation")
+    if expected_mounts is not None and set(device_mount_points(device=current)) != set(expected_mounts):
+        raise StorageProbeError("configured storage mounts changed during the operation")
+    return current
+
+
+def recheck_nas_storage(previous):
+    current = recheck_storage(previous)
+    if not device_mounted_at_nas(current):
+        raise StorageProbeError("storage is no longer verified at the NAS mount point")
+    return current
+
+
+def report_storage_failure(error, *, attempted=False, publish=False):
+    if attempted:
+        log(f"✖ Operation attempted, result unverified: {error}")
+        log("Do not retry the operation blindly.")
+    else:
+        log(f"✖ Storage state unknown: {error}")
+    log(STORAGE_RECHECK)
+    if publish:
+        write_state(None, None)
+    return False
+
 
 def ensure_mount_point():
     try:
@@ -463,92 +591,118 @@ def device_exists():
     return os.path.exists(DEVICE)
 
 
-def cleanup_other_mounts(confirm=True):
-    mounts = [point for point in device_mount_points() if os.path.realpath(point) != os.path.realpath(MOUNT_POINT)]
-    if mounts and confirm:
-        log("⚠ Storage is mounted outside the Nasberry mount point.")
-        log(f"Current mount point : {', '.join(mounts)}")
-        log(f"Nasberry mount point: {MOUNT_POINT}")
-        if not sys.stdin.isatty():
-            log("✖ Confirmation is required before moving externally mounted storage.")
-            log("Run this command interactively to continue.")
-            return False
-        try:
-            answer = input("Move it into NAS mode? [y/N]: ").strip().lower()
-        except EOFError:
-            log("✖ Confirmation is required before moving externally mounted storage.")
-            return False
-        if answer not in {"y", "yes"}:
-            log("Mount cancelled; storage remains mounted elsewhere")
-            return False
-    for point in mounts:
-        log(f"Moving storage from {point} into NAS mode...")
-        result = run(sudo_cmd("umount", point))
-        if result.returncode != 0:
-            log(f"✖ Could not unmount {point}: {result.stderr.strip() or 'device may be busy'}")
-            return False
-    return True
-
-
-def mount_storage(repair_permissions=False, confirm_external_move=True):
-    operation_header("MOUNT STORAGE", "Preparing storage for NAS access")
-    stopped_share_for_repair = False
-    options = storage_mount_options()
-    if options is None:
-        if SHARE_USER:
-            log(f"✖ Cannot mount this filesystem safely because the configured Linux share user does not exist: {SHARE_USER!r}")
-        else:
-            log("✖ Cannot mount this filesystem safely because no Linux share user is configured.")
-        log("This filesystem requires mount ownership options.")
-        log("Run 'sudo nasberry setup' to select a valid share user.")
-        return False
-    if not ensure_mount_point():
-        write_state(is_mounted(), service_active())
-        return False
-    if is_mounted() and not device_mounted_at_nas():
-        log(f"✖ Mount point is already occupied by a different filesystem: {MOUNT_POINT}")
-        log("Unmount it or choose another Nasberry mount point before starting sharing.")
-        write_state(False, service_active())
-        return False
-    if not cleanup_other_mounts(confirm=confirm_external_move):
-        write_state(is_mounted(), service_active())
-        return False
-    if is_mounted() and repair_permissions and options:
-        if service_active():
-            if not stop_share():
-                log("✖ Could not stop sharing before repairing storage permissions")
+def cleanup_other_mounts(confirm=True, *, device=None):
+    attempted = False
+    try:
+        if device is None:
+            device = configured_storage_device()
+        remaining = device_mount_points(device=device)
+        mounts = [point for point in remaining if os.path.realpath(point) != os.path.realpath(MOUNT_POINT)]
+        if mounts and confirm:
+            log("⚠ Storage is mounted outside the Nasberry mount point.")
+            log(f"Current mount point : {', '.join(mounts)}")
+            log(f"Nasberry mount point: {MOUNT_POINT}")
+            if not sys.stdin.isatty():
+                log("✖ Confirmation is required before moving externally mounted storage.")
+                log("Run this command interactively to continue.")
                 return False
-            stopped_share_for_repair = True
-        result = run(sudo_cmd("umount", MOUNT_POINT))
-        if result.returncode != 0:
-            log(f"✖ Could not remount storage: {result.stderr.strip() or 'device may be busy'}")
-            restore_share_after_failed_remount(stopped_share_for_repair)
-            return False
-    if is_mounted():
-        log("✔ Storage is already mounted in NAS mode")
-        write_state(True, service_active())
+            try:
+                answer = input("Move it into NAS mode? [y/N]: ").strip().lower()
+            except EOFError:
+                log("✖ Confirmation is required before moving externally mounted storage.")
+                return False
+            if answer not in {"y", "yes"}:
+                log("Mount cancelled; storage remains mounted elsewhere")
+                return False
+        if mounts:
+            recheck_storage(device, remaining)
+        for point in mounts:
+            log(f"Moving storage from {point} into NAS mode...")
+            attempted = True
+            result = run(sudo_cmd("umount", point))
+            observed = recheck_storage(device)
+            if result.returncode != 0:
+                log(f"✖ Could not unmount {point}: {terminal_safe_detail(result.stderr.strip()) or 'device may be busy'}")
+                write_state(observed, service_active())
+                return False
+            remaining = [mount for mount in remaining if mount != point]
+            if set(device_mount_points(device=observed)) != set(remaining):
+                raise StorageProbeError("external unmount did not leave the expected mount state")
         return True
-    if not device_exists():
-        candidates = detect_storage_devices()
-        log(f"✖ Configured storage device not found: {DEVICE}")
-        log("Run 'nasberry setup' to select a drive." if candidates else "Connect a formatted USB drive, then run 'nasberry setup'.")
-        write_state(False, service_active())
-        return False
-    log(f"Mounting {DEVICE} at {MOUNT_POINT}...")
-    result = run(sudo_cmd("mount", *options, DEVICE, MOUNT_POINT))
-    time.sleep(CHECK_DELAY)
-    mounted = result.returncode == 0 and device_mounted_at_nas()
-    if mounted:
-        log(f"✔ Storage mounted in NAS mode at {MOUNT_POINT}")
-    else:
-        detail = result.stderr.strip() or result.stdout.strip() or "unknown mount error"
-        log(f"✖ Mount failed: {detail}")
-        log("Run 'nasberry doctor' for suggested fixes.")
-        if stopped_share_for_repair:
-            restore_share_after_failed_remount(stopped_share_for_repair)
-    actual_mounted = device_mounted_at_nas() if stopped_share_for_repair else mounted
-    write_state(actual_mounted, service_active())
-    return mounted
+    except StorageProbeError as exc:
+        return report_storage_failure(exc, attempted=attempted, publish=True)
+
+
+def mount_storage(repair_permissions=False, confirm_external_move=True, *, expected_device=None):
+    operation_header("MOUNT STORAGE", "Preparing storage for NAS access")
+    attempted = False
+    stopped_share_for_repair = False
+    try:
+        device = configured_storage_device() if expected_device is None else recheck_storage(expected_device)
+        options = storage_mount_options(device)
+        if options is None:
+            if SHARE_USER:
+                log(f"✖ Cannot mount this filesystem safely because the configured Linux share user does not exist: {SHARE_USER!r}")
+            else:
+                log("✖ Cannot mount this filesystem safely because no Linux share user is configured.")
+            log("This filesystem requires mount ownership options.")
+            log("Run 'sudo nasberry setup' to select a valid share user.")
+            return False
+        if not ensure_mount_point():
+            write_state(device, service_active())
+            return False
+        mounts = device_mount_points(device=device)
+        at_nas = device_mounted_at_nas(device)
+        external = [point for point in mounts if os.path.realpath(point) != os.path.realpath(MOUNT_POINT)]
+        if not cleanup_other_mounts(confirm=confirm_external_move, device=device):
+            return False
+        if external:
+            attempted = True
+            device = recheck_storage(device, [point for point in mounts if point not in external])
+        if at_nas and repair_permissions and options:
+            if service_active():
+                if not stop_share():
+                    log("✖ Could not stop sharing before repairing storage permissions")
+                    return False
+                attempted = stopped_share_for_repair = True
+            recheck_storage(device, device_mount_points(device=device))
+            attempted = True
+            result = run(sudo_cmd("umount", MOUNT_POINT))
+            observed = recheck_storage(device)
+            if result.returncode != 0:
+                log(f"✖ Could not remount storage: {terminal_safe_detail(result.stderr.strip()) or 'device may be busy'}")
+                restore_share_after_failed_remount(stopped_share_for_repair, observed)
+                return False
+            if device_mount_points(device=observed):
+                raise StorageProbeError("storage mounts remain after permission unmount")
+            device = observed
+        elif at_nas:
+            if not external:
+                device = recheck_storage(device, mounts)
+            log("✔ Storage is already mounted in NAS mode")
+            write_state(device, service_active())
+            return True
+        elif not external:
+            device = recheck_storage(device, [])
+        log(f"Mounting {DEVICE} at {MOUNT_POINT}...")
+        attempted = True
+        result = run(sudo_cmd("mount", *options, DEVICE, MOUNT_POINT))
+        time.sleep(CHECK_DELAY)
+        observed = recheck_storage(device)
+        mounted = result.returncode == 0 and device_mounted_at_nas(observed)
+        if mounted:
+            log(f"✔ Storage mounted in NAS mode at {MOUNT_POINT}")
+        else:
+            detail = terminal_safe_detail(result.stderr.strip() or result.stdout.strip())
+            log(f"✖ Mount failed: {detail or 'configured storage was not confirmed at the NAS mount point'}")
+            log("Run 'nasberry doctor' for suggested fixes.")
+            if stopped_share_for_repair:
+                restore_share_after_failed_remount(stopped_share_for_repair, observed)
+                return False
+        write_state(observed, service_active())
+        return mounted
+    except StorageProbeError as exc:
+        return report_storage_failure(exc, attempted=attempted, publish=True)
 
 
 def service_exists(service):
@@ -582,51 +736,56 @@ def enforce_boot_safety():
 
 def unmount_storage():
     operation_header("UNMOUNT STORAGE", "Safely disconnecting NAS storage")
-    mount_point = active_mount_point()
+    attempted = False
+    try:
+        device = configured_storage_device()
+        mount_point = active_mount_point(device)
+        if not mount_point:
+            log("✔ Storage is already unmounted")
+            write_state(device, service_active())
+            return True
 
-    if not mount_point:
-        log("✔ Storage is already unmounted")
-        write_state(False, service_active())
-        return True
+        if not device_mounted_at_nas(device):
+            log("⚠ Storage is mounted outside the Nasberry mount point")
+            log(f"Current mount point : {mount_point}")
+            log(f"Nasberry mount point: {MOUNT_POINT}")
+            if not sys.stdin.isatty():
+                log("✖ Confirmation is required before unmounting externally mounted storage.")
+                log("Run this command interactively to continue.")
+                return False
+            try:
+                answer = input("Unmount this drive anyway? [y/N]: ").strip().lower()
+            except EOFError:
+                log("✖ Confirmation is required before unmounting externally mounted storage.")
+                return False
+            if answer not in {"y", "yes"}:
+                log("Unmount cancelled")
+                write_state(device, service_active())
+                return False
+            recheck_storage(device, device_mount_points(device=device))
 
-    mounted_elsewhere = os.path.realpath(mount_point) != os.path.realpath(MOUNT_POINT)
+        if service_active():
+            if not stop_share():
+                log("✖ Refusing to unmount while the share is still active")
+                return False
+            attempted = True
+            recheck_storage(device, device_mount_points(device=device))
 
-    if mounted_elsewhere:
-        log("⚠ Storage is mounted outside the Nasberry mount point")
-        log(f"Current mount point : {mount_point}")
-        log(f"Nasberry mount point: {MOUNT_POINT}")
-        if not sys.stdin.isatty():
-            log("✖ Confirmation is required before unmounting externally mounted storage.")
-            log("Run this command interactively to continue.")
-            return False
-        try:
-            answer = input("Unmount this drive anyway? [y/N]: ").strip().lower()
-        except EOFError:
-            log("✖ Confirmation is required before unmounting externally mounted storage.")
-            return False
-        if answer not in {"y", "yes"}:
-            log("Unmount cancelled")
-            write_state(True, service_active())
-            return False
-
-    if service_active() and not stop_share():
-        log("✖ Refusing to unmount while the share is still active")
-        return False
-
-    log(f"Safely unmounting storage from {mount_point}...")
-    result = run(sudo_cmd("umount", mount_point))
-    time.sleep(CHECK_DELAY)
-
-    still_mounted = bool(device_mount_points())
-    unmounted = result.returncode == 0 and not still_mounted
-
-    if unmounted:
-        log("✔ Storage safely unmounted")
-    else:
-        log(f"✖ Unmount failed: {result.stderr.strip() or 'device may be busy'}")
-
-    write_state(still_mounted, service_active())
-    return unmounted
+        log(f"Safely unmounting storage from {mount_point}...")
+        attempted = True
+        result = run(sudo_cmd("umount", mount_point))
+        time.sleep(CHECK_DELAY)
+        observed = recheck_storage(device)
+        unmounted = result.returncode == 0 and not device_mount_points(device=observed)
+        if unmounted:
+            log("✔ Storage safely unmounted")
+        else:
+            detail = terminal_safe_detail(result.stderr.strip()) or "device may be busy or mounts remain"
+            log(f"✖ Unmount failed: {detail}. Do not disconnect.")
+        write_state(observed, service_active())
+        return unmounted
+    except StorageProbeError as exc:
+        return report_storage_failure(exc, attempted=attempted, publish=True)
 
 
 def public_share_path():
@@ -807,20 +966,27 @@ def enabled_shares():
     return [share for share in load_shares() if share.get("enabled", True)]
 
 
-def nasberry_sharing_online(enabled=None):
+def nasberry_sharing_online(enabled=None, *, device=None):
     if enabled is None:
         enabled = enabled_shares()
-    return bool(enabled) and device_mounted_at_nas() and service_active()
+    return bool(enabled) and device_mounted_at_nas(device) and service_active()
 
 
-def ensure_share_folders():
+def ensure_share_folders(*, expected_device=None):
     if not SHARE_USER:
         log("✖ No Samba user is configured")
         return False
-    if not device_mounted_at_nas():
+    try:
+        device = configured_storage_device() if expected_device is None else recheck_nas_storage(expected_device)
+    except StorageProbeError as exc:
+        if expected_device is not None:
+            raise
+        return report_storage_failure(exc, publish=True)
+    if not device_mounted_at_nas(device):
         log("✖ Refusing to create shared folders while storage is unmounted")
         return False
     try:
+        mount_permissions = filesystem_uses_mount_permissions(device)
         owner = pwd.getpwnam(SHARE_USER)
         shares = load_shares()
         for index, share in enumerate(shares):
@@ -831,7 +997,6 @@ def ensure_share_folders():
             if folder.is_symlink():
                 raise OSError(f"{share['name']} folder must not be a symbolic link")
             folder.mkdir(parents=True, exist_ok=True)
-            mount_permissions = filesystem_uses_mount_permissions()
             if not mount_permissions:
                 os.chown(folder, owner.pw_uid, owner.pw_gid)
                 os.chmod(folder, 0o755 if share.get("read_only") else 0o775)
@@ -852,16 +1017,22 @@ def storage_folder_path(name):
     return os.path.join(MOUNT_POINT, name)
 
 
-def ensure_storage_layout():
+def ensure_storage_layout(*, expected_device=None):
     if not SHARE_USER:
         log("✖ No Samba user is configured")
         return False
-    if not device_mounted_at_nas():
+    try:
+        device = configured_storage_device() if expected_device is None else recheck_nas_storage(expected_device)
+    except StorageProbeError as exc:
+        if expected_device is not None:
+            raise
+        return report_storage_failure(exc, publish=True)
+    if not device_mounted_at_nas(device):
         log("✖ Refusing to create the storage layout while storage is unmounted")
         return False
     try:
+        mount_permissions = filesystem_uses_mount_permissions(device)
         owner = pwd.getpwnam(SHARE_USER)
-        mount_permissions = filesystem_uses_mount_permissions()
         for name, mode in (("Public", 0o775), ("Private", 0o700), ("Backups", 0o700)):
             folder = Path(storage_folder_path(name))
             if folder.is_symlink():
@@ -879,9 +1050,9 @@ def ensure_storage_layout():
         return False
 
 
-def ensure_public_folder():
+def ensure_public_folder(*, expected_device=None):
     """Compatibility wrapper used by the online path; setup/repair manage the full layout."""
-    return ensure_share_folders()
+    return ensure_share_folders(expected_device=expected_device)
 
 
 def samba_shares():
@@ -1228,45 +1399,56 @@ def start_share():
         return False
     if not service_exists(SAMBA_SERVICE):
         log(f"✖ Samba service '{SAMBA_SERVICE}' was not found. Run 'nasberry doctor'.")
-        write_state(is_mounted(), False)
+        record_samba_state(False)
         return False
     if not share_user_preflight(SHARE_USER):
         return False
-    if not device_mounted_at_nas() and not mount_storage():
-        log("✖ Refusing to start sharing without mounted storage")
-        return False
-    if not ensure_public_folder():
-        log("✖ Refusing to start sharing without safe shared folders")
-        return False
-    valid, reason = samba_config_valid()
-    if not valid:
-        log(f"✖ Samba configuration is not ready: {reason}")
-        log("Run 'sudo nasberry repair-samba' to recreate it.")
-        return False
-    log("Starting file sharing...")
-    result = run(sudo_cmd("systemctl", "start", SAMBA_SERVICE))
-    time.sleep(1)
-    active = result.returncode == 0 and service_active()
-    if active:
-        log("✔ Sharing online")
-        print_connection_info()
-    else:
-        log(f"✖ Failed to start sharing: {result.stderr.strip() or 'check systemctl status'}")
-    write_state(is_mounted(), active)
-    return active
+    attempted = False
+    try:
+        device = configured_storage_device()
+        if not device_mounted_at_nas(device):
+            if not mount_storage(expected_device=device):
+                log("✖ Refusing to start sharing without mounted storage")
+                return False
+            attempted = True
+        if not ensure_public_folder(expected_device=device):
+            log("✖ Refusing to start sharing without safe shared folders")
+            return False
+        attempted = True
+        valid, reason = samba_config_valid()
+        if not valid:
+            log(f"✖ Samba configuration is not ready: {reason}")
+            log("Run 'sudo nasberry repair-samba' to recreate it.")
+            return False
+        observed = recheck_nas_storage(device)
+        log("Starting file sharing...")
+        result = run(sudo_cmd("systemctl", "start", SAMBA_SERVICE))
+        time.sleep(1)
+        active = result.returncode == 0 and service_active()
+        observed = recheck_nas_storage(observed)
+        if active:
+            log("✔ Sharing online")
+            print_connection_info(enabled)
+        else:
+            log(f"✖ Failed to start sharing: {result.stderr.strip() or 'check systemctl status'}")
+        write_state(observed, active)
+        return active
+    except StorageProbeError as exc:
+        return report_storage_failure(exc, attempted=attempted, publish=True)
 
 
 def stop_share():
     operation_header("STOP SHARING", "Taking Nasberry shared folders offline")
     if not service_exists(SAMBA_SERVICE):
-        write_state(is_mounted(), False)
+        record_samba_state(False)
         return True
     log("Stopping file sharing...")
     result = run(sudo_cmd("systemctl", "stop", SAMBA_SERVICE))
     time.sleep(1)
-    stopped = result.returncode == 0 and not service_active()
+    active = service_active()
+    stopped = result.returncode == 0 and not active
     log("✔ Sharing offline" if stopped else f"✖ Failed to stop sharing: {result.stderr.strip()}")
-    write_state(is_mounted(), service_active())
+    record_samba_state(active)
     return stopped
 
 
@@ -1298,13 +1480,18 @@ def panic_lock():
     return stop_share() and unmount_storage()
 
 
-def write_state(mounted, shared):
-    mount_state = storage_mount_state()
-    active = active_mount_point()
+def write_state(device, shared):
+    if device is None:
+        mounted = shared = mount_state = "unknown"
+        active = ""
+    else:
+        active = active_mount_point(device)
+        mount_state = storage_mount_state(device)
+        mounted, shared = int(bool(active)), int(shared)
     try:
         Path(STATE_FILE).parent.mkdir(parents=True, exist_ok=True)
         Path(STATE_FILE).write_text(
-            f"MOUNTED={int(mounted)}\nSHARED={int(shared)}\nDEVICE={DEVICE}\nMOUNT_POINT={MOUNT_POINT}\n"
+            f"MOUNTED={mounted}\nSHARED={shared}\nDEVICE={DEVICE}\nMOUNT_POINT={MOUNT_POINT}\n"
             f"MOUNT_STATE={mount_state}\nACTIVE_MOUNT_POINT={active}\nNAS_MOUNT_POINT={MOUNT_POINT}\n"
             f"UPDATED_AT={datetime.now().isoformat(timespec='seconds')}\n"
         )
@@ -1312,8 +1499,21 @@ def write_state(mounted, shared):
         log(f"⚠ Could not write state file: {exc}")
 
 
-def disk_usage():
-    mount_point = active_mount_point()
+def record_samba_state(shared):
+    # A protective stop is independent of storage verification.
+    try:
+        device = configured_storage_device()
+    except StorageProbeError as exc:
+        report_storage_failure(exc, publish=True)
+    else:
+        write_state(device, shared)
+
+
+def disk_usage(device=None):
+    try:
+        mount_point = active_mount_point(device)
+    except StorageProbeError as exc:
+        return f"Unknown: {exc}. {STORAGE_RECHECK}"
 
     if not mount_point:
         return "Not mounted"
@@ -1365,24 +1565,35 @@ def local_addresses():
     return addresses
 
 
-def print_connection_info():
+def print_connection_info(enabled=None):
     try:
-        if not enabled_shares():
-            print("\nConnection information: no Nasberry shared folders are enabled.")
-            return
+        if enabled is None:
+            enabled = enabled_shares()
     except ShareConfigError as exc:
-        print(f"\nConnection information unavailable: {exc}")
+        print(f"\nConnection information unavailable: {terminal_safe_detail(str(exc))}")
         return
-    addresses = local_addresses()
+    if not enabled:
+        print("\nConnection information: no Nasberry shared folders are enabled.")
+        return
+    addresses = list(dict.fromkeys(
+        address for address in local_addresses() if isinstance(address, str) and usable_address(address)
+    ))
     if not addresses:
         log("Network address unavailable; run 'nasberry doctor'.")
         return
 
-    print("\nConnect from another device:")
-    for address in addresses:
-        print(f"  Windows      : \\\\{address}\\{SHARE_NAME}")
-        print(f"  macOS/Linux  : smb://{address}/{SHARE_NAME}")
-        print(f"  Android/iOS  : smb://{address}/{SHARE_NAME}")
+    print("\nConnection hints for another device:")
+    for share in enabled:
+        name = share["name"]
+        if not name.isprintable():
+            print("  Connection address unavailable: a share name cannot be displayed safely.")
+            continue
+        segment = quote(name, safe="")
+        print(f"  {name} ({'read-only' if share['read_only'] else 'read-write'})")
+        for address in addresses:
+            print(f"  Windows      : \\\\{address}\\{name}")
+            print(f"  macOS/Linux  : smb://{address}/{segment}")
+            print(f"  Android/iOS  : smb://{address}/{segment}")
 
 
 def check(label, ok, detail, fix="", label_width=0):
@@ -1405,8 +1616,12 @@ def operation_header(title, subtitle):
 
 
 def public_folder_access_valid():
-    if not device_mounted_at_nas():
-        return True, "not checked while storage is safely unmounted"
+    try:
+        device = configured_storage_device()
+    except StorageProbeError as exc:
+        return False, f"storage unknown: {exc}. {STORAGE_RECHECK}"
+    if not device_mounted_at_nas(device):
+        return True, f"not checked while storage is {storage_mount_state_label(device)}"
     folder = Path(public_share_path())
     if folder.is_symlink():
         return False, "Public folder is a symbolic link"
@@ -1426,9 +1641,9 @@ def public_folder_access_valid():
     return True, f"writable by {SHARE_USER}"
 
 
-def share_folder_status(share):
-    if not device_mounted_at_nas():
-        return True, "not checked while storage is safely unmounted"
+def share_folder_status(share, device=None):
+    if not device_mounted_at_nas(device):
+        return True, "not checked while storage is outside NAS mode"
     ok, reason = validate_share(dict(share), [])
     if not ok:
         return False, reason
@@ -1444,21 +1659,21 @@ def share_folder_status(share):
         entry = folder.stat()
     except (KeyError, OSError) as exc:
         return False, str(exc)
-    if entry.st_uid != owner.pw_uid and not filesystem_uses_mount_permissions():
+    if entry.st_uid != owner.pw_uid and not filesystem_uses_mount_permissions(device):
         return False, f"owned by UID {entry.st_uid}, expected {owner.pw_uid} ({SHARE_USER})"
     return True, f"{'read-only' if share.get('read_only') else 'read-write'} at {folder}"
 
 
-def protected_folder_status(name):
-    if not device_mounted_at_nas():
-        return True, "not checked while storage is safely unmounted"
+def protected_folder_status(name, device=None):
+    if not device_mounted_at_nas(device):
+        return True, "not checked while storage is outside NAS mode"
     folder = Path(storage_folder_path(name))
     if folder.is_symlink():
         return False, f"{name} folder is a symbolic link"
     if not folder.is_dir():
         return False, f"missing: {folder}"
-    if filesystem_uses_mount_permissions():
-        filesystem = storage_filesystem() or "this filesystem"
+    if filesystem_uses_mount_permissions(device):
+        filesystem = storage_filesystem(device)
         return True, f"local-only; {filesystem} has no per-folder Unix permissions"
     if not SHARE_USER:
         return False, "no configured share user"
@@ -1489,10 +1704,8 @@ def samba_account_valid():
 
 def print_windows_credential_hint():
     print("\nWindows connection help:")
-    print(r"  1. Connect directly to \\IP\Public (replace IP with this Nasberry's address).")
-    print("  2. If Windows cached an old Samba password, open Command Prompt and run:")
-    print("     net use * /delete /y")
-    print("  3. Reconnect to the Public share; stale shares may remain visible until Windows reconnects.")
+    print("  If Windows cached an old Samba password, disconnect only the affected share in Explorer.")
+    print("  Use the addresses shown by 'sudo nasberry status' to reconnect to an enabled share.")
 
 
 def doctor():
@@ -1509,17 +1722,21 @@ def doctor():
     for command in ("mount", "umount", "lsblk", "systemctl", "smbd", "testparm", "ip", "smbpasswd", "pdbedit"):
         results.append(check(f"Required command: {command}", command_exists(command), shutil.which(command) or "missing", "Re-run install.sh.", label_width))
     section_header("STORAGE")
+    device = None
     if config_ok:
-        results.append(check("Storage device", device_exists(), DEVICE, "Connect the drive or run 'sudo nasberry setup'.", label_width))
+        try:
+            device = configured_storage_device()
+        except StorageProbeError as exc:
+            results.append(check("Mount state", False, f"unknown: {exc}", STORAGE_RECHECK, label_width))
+        else:
+            results.append(check("Storage device", True, DEVICE, label_width=label_width))
+            active = active_mount_point(device)
+            label = storage_mount_state_label(device)
+            detail = f"{label} at {active}" if active else label
+            if active and not device_mounted_at_nas(device):
+                detail += f"; configured Nasberry mount point: {MOUNT_POINT}"
+            results.append(check("Mount state", True, detail, label_width=label_width))
         results.append(check("Mount point", os.path.isdir(MOUNT_POINT), MOUNT_POINT, f"Create it with: sudo mkdir -p {MOUNT_POINT}", label_width))
-        mount_state = storage_mount_state()
-        active = active_mount_point()
-        mount_details = {
-            "safely_unmounted": "safely unmounted",
-            "mounted_nas": f"mounted in NAS mode at {active}",
-            "mounted_elsewhere": f"mounted elsewhere at {active}; configured Nasberry mount point: {MOUNT_POINT}",
-        }
-        results.append(check("Mount state", True, mount_details[mount_state], label_width=label_width))
         try:
             shares = load_shares()
             enabled = [share for share in shares if share.get("enabled", True)]
@@ -1527,16 +1744,18 @@ def doctor():
             if not enabled:
                 detail = f"{detail}; no Nasberry shares enabled"
             results.append(check("Share configuration", True, detail, label_width=label_width))
-            for share in enabled:
-                share_ok, share_detail = share_folder_status(share)
-                results.append(check(f"[{share['name']}] folder", share_ok, share_detail, "Run 'sudo nasberry repair-samba' to repair it.", label_width))
+            if device is not None:
+                for share in enabled:
+                    share_ok, share_detail = share_folder_status(share, device)
+                    results.append(check(f"[{share['name']}] folder", share_ok, share_detail, "Run 'sudo nasberry repair-samba' to repair it.", label_width))
         except ShareConfigError as exc:
             detail = str(exc)
             fix = "Run 'sudo nasberry setup'." if "missing" in detail else f"Inspect or repair {SHARES_FILE}."
             results.append(check("Share configuration", False, detail, fix, label_width))
-        for folder_name in ("Private", "Backups"):
-            protected_ok, protected_detail = protected_folder_status(folder_name)
-            results.append(check(f"{folder_name} folder protection", protected_ok, protected_detail, "Run 'sudo nasberry repair-samba' to create or repair it.", label_width))
+        if device is not None:
+            for folder_name in ("Private", "Backups"):
+                protected_ok, protected_detail = protected_folder_status(folder_name, device)
+                results.append(check(f"{folder_name} folder protection", protected_ok, protected_detail, "Run 'sudo nasberry repair-samba' to create or repair it.", label_width))
     else:
         results.append(check("Storage configuration", False, "not checked without valid configuration", config_fix, label_width))
     section_header("SAMBA")
@@ -1549,8 +1768,10 @@ def doctor():
     else:
         results.append(check("Samba configuration", False, "not checked without valid configuration", config_fix, label_width))
     section_header("NETWORK")
-    if config_ok:
+    if device is not None:
         print_connection_info()
+    elif config_ok:
+        print("Connection information: not checked while storage is unverified")
     else:
         print("Connection information: not checked without valid configuration")
     section_header("RESULT")
@@ -1561,7 +1782,11 @@ def doctor():
 
 
 def choose_device(non_interactive=False):
-    candidates = detect_storage_devices()
+    try:
+        candidates = detect_storage_devices()
+    except StorageProbeError as exc:
+        report_storage_failure(exc)
+        return None
     if not candidates:
         log("✖ No suitable formatted storage drives were detected.")
         return None
@@ -1569,7 +1794,9 @@ def choose_device(non_interactive=False):
         return candidates[0]
     print("\nDetected storage drives:")
     for index, item in enumerate(candidates, 1):
-        print(f"  {index}) {item.get('path')}  label={item.get('label') or '-'}  size={item.get('size') or '-'}  filesystem={item.get('fstype')}")
+        print(f"  {index}) {item.get('path') or item.get('name')}  "
+              f"label={terminal_safe_detail(item.get('label') or '-')}  "
+              f"size={terminal_safe_detail(str(item.get('size') or '-'))}  filesystem={item.get('fstype')}")
     answer = input(f"Select drive [1-{len(candidates)}] (default 1): ").strip() or "1"
     try:
         return candidates[int(answer) - 1]
@@ -1775,11 +2002,17 @@ def setup_preflight(selected, share_user):
     mount_path = Path(MOUNT_POINT)
     if mount_path.is_symlink() or (mount_path.exists() and not mount_path.is_dir()):
         failures.append(f"mount point is unsafe (must be a real directory): {MOUNT_POINT}")
-    elif is_mounted():
-        selected_mounts = [os.path.realpath(point) for point in device_mount_points(device_path)]
-        if os.path.realpath(MOUNT_POINT) not in selected_mounts:
-            failures.append(f"mount point is already busy with another device: {MOUNT_POINT}")
-    elif mount_path.is_dir():
+    elif device_path and selected.get("uuid") and os.path.exists(device_path):
+        try:
+            selected_now = configured_storage_device(device_path, expected_uuid=selected["uuid"])
+            if selected_now.get("fstype") != selected.get("fstype"):
+                raise StorageProbeError("selected storage identity changed during setup")
+            future_path = os.environ.get("NASBERRY_DEVICE", f"/dev/disk/by-uuid/{selected['uuid']}")
+            if os.path.realpath(future_path) != os.path.realpath(device_path):
+                raise StorageProbeError("configured device path does not identify the selected drive")
+        except StorageProbeError as exc:
+            failures.append(f"storage state unknown: {exc}. {STORAGE_RECHECK}")
+    if mount_path.is_dir() and not is_mounted():
         try:
             if any(mount_path.iterdir()):
                 failures.append(f"unmounted mount point is not empty: {MOUNT_POINT}")
@@ -1809,45 +2042,75 @@ def setup_preflight(selected, share_user):
     return True
 
 
-def restart_samba_service():
-    if not service_exists(SAMBA_SERVICE):
-        log(f"✖ Samba service '{SAMBA_SERVICE}' was not found. On Raspberry Pi OS/Debian, install the samba package and run 'sudo nasberry doctor'.")
-        write_state(is_mounted(), False)
-        return False
-    result = run(sudo_cmd("systemctl", "restart", SAMBA_SERVICE))
-    active = result.returncode == 0 and service_active()
-    if not active:
-        log(f"✖ Samba restart failed: {result.stderr.strip()}")
-        write_state(is_mounted(), service_active())
-        return False
-    write_state(is_mounted(), active)
-    return True
+def restart_samba_service(*, expected_device=None):
+    attempted = expected_device is not None
+    try:
+        device = configured_storage_device() if expected_device is None else recheck_nas_storage(expected_device)
+        if not device_mounted_at_nas(device):
+            log("✖ Refusing to restart sharing without verified NAS storage")
+            return False
+        if not service_exists(SAMBA_SERVICE):
+            log(f"✖ Samba service '{SAMBA_SERVICE}' was not found. On Raspberry Pi OS/Debian, install the samba package and run 'sudo nasberry doctor'.")
+            write_state(device, False)
+            return False
+        attempted = True
+        result = run(sudo_cmd("systemctl", "restart", SAMBA_SERVICE))
+        observed = recheck_nas_storage(device)
+        active = service_active()
+        if result.returncode != 0 or not active:
+            log(f"✖ Samba restart failed: {result.stderr.strip()}")
+            write_state(observed, active)
+            return False
+        write_state(observed, active)
+        return True
+    except StorageProbeError as exc:
+        return report_storage_failure(exc, attempted=attempted, publish=True)
 
 
-def restore_share_after_failed_remount(stopped_by_operation):
+def restore_share_after_failed_remount(stopped_by_operation, device=None):
     if not stopped_by_operation:
+        if device is not None:
+            write_state(device, service_active())
         return False
-    if not device_mounted_at_nas():
-        log("⚠ Previous sharing service was not restored because storage is not mounted in NAS mode")
-        write_state(is_mounted(), service_active())
+    try:
+        if device is None:
+            device = configured_storage_device()
+        if not device_mounted_at_nas(device):
+            log("⚠ Previous sharing service was not restored because storage is not mounted in NAS mode")
+            write_state(device, service_active())
+            return False
+        if not service_exists(SAMBA_SERVICE):
+            log(f"⚠ Previous sharing service could not be restored because '{SAMBA_SERVICE}' was not found")
+            write_state(device, False)
+            return False
+        valid, reason = samba_config_valid()
+        if not valid:
+            log(f"⚠ Previous sharing service was not restored because Samba configuration is not safe: {reason}")
+            write_state(device, service_active())
+            return False
+        device = recheck_storage(device)
+        if not device_mounted_at_nas(device):
+            raise StorageProbeError("storage is no longer verified at the NAS mount point")
+        result = run(sudo_cmd("systemctl", "start", SAMBA_SERVICE))
+        observed = recheck_storage(device)
+        if not device_mounted_at_nas(observed):
+            raise StorageProbeError("storage is no longer verified at the NAS mount point")
+        active = result.returncode == 0 and service_active()
+        if active:
+            log("✔ Previous sharing service restored")
+        else:
+            log(f"⚠ Previous sharing service could not be restored: {result.stderr.strip() or 'check systemctl status'}")
+        write_state(observed, active)
+        return active
+    except StorageProbeError as exc:
+        return report_storage_failure(exc, attempted=True, publish=True)
+
+
+def prepare_storage_and_configure_samba(device):
+    if not ensure_storage_layout(expected_device=device) or not ensure_share_folders(expected_device=device):
         return False
-    if not service_exists(SAMBA_SERVICE):
-        log(f"⚠ Previous sharing service could not be restored because '{SAMBA_SERVICE}' was not found")
-        write_state(is_mounted(), False)
-        return False
-    valid, reason = samba_config_valid()
-    if not valid:
-        log(f"⚠ Previous sharing service was not restored because Samba configuration is not safe: {reason}")
-        write_state(is_mounted(), service_active())
-        return False
-    result = run(sudo_cmd("systemctl", "start", SAMBA_SERVICE))
-    active = result.returncode == 0 and service_active()
-    if active:
-        log("✔ Previous sharing service restored")
-    else:
-        log(f"⚠ Previous sharing service could not be restored: {result.stderr.strip() or 'check systemctl status'}")
-    write_state(is_mounted(), active)
-    return active
+    recheck_nas_storage(device)
+    return configure_samba_share()
 
 
 def repair_samba_share():
@@ -1863,21 +2126,29 @@ def repair_samba_share():
         return False
     if not share_user_preflight(SHARE_USER):
         return False
+    try:
+        device = configured_storage_device()
+    except StorageProbeError as exc:
+        return report_storage_failure(exc, publish=True)
     if not migrate_missing_legacy_shares_file():
         return False
     if not share_config_preflight():
         return False
     if not samba_config_preflight():
         return False
-    if not mount_storage(repair_permissions=True, confirm_external_move=True):
+    if not mount_storage(repair_permissions=True, confirm_external_move=True, expected_device=device):
         log("✖ Samba repair failed. Review the validation error above.")
         return False
-    if not ensure_storage_layout() or not ensure_share_folders() or not configure_samba_share():
+    try:
+        prepared = prepare_storage_and_configure_samba(device)
+    except StorageProbeError as exc:
+        return report_storage_failure(exc, attempted=True, publish=True)
+    if not prepared:
         log("✖ Samba repair failed. Review the validation error above.")
         if not service_active():
             log("⚠ File sharing remains offline because the repair did not complete safely.")
         return False
-    if not restart_samba_service():
+    if not restart_samba_service(expected_device=device):
         return False
     log("✔ Samba shares repaired and validated")
     return True
@@ -2050,18 +2321,25 @@ def setup(non_interactive=False, skip_pin=False, share_user_arg=None):
         return False
     if not share_config_preflight():
         return False
-    configured = mount_storage(repair_permissions=True, confirm_external_move=False) and ensure_storage_layout() and ensure_share_folders() and configure_samba_share()
     password_updated = False
-    if configured and settings.get("share_user") and not non_interactive and command_exists("smbpasswd"):
-        log(f"Set the Samba network password for {settings['share_user']}:")
-        password_result = subprocess.run(["smbpasswd", "-a", settings["share_user"]], check=False)
-        account_ok, account_detail = samba_account_valid() if password_result.returncode == 0 else (False, "smbpasswd failed")
-        configured = password_result.returncode == 0 and account_ok
-        password_updated = configured
-        if not configured:
-            log(f"✖ Samba password/account setup failed: {account_detail}")
-    if configured:
-        configured = restart_samba_service()
+    try:
+        configured = (
+            mount_storage(repair_permissions=True, confirm_external_move=False, expected_device=selected)
+            and prepare_storage_and_configure_samba(selected)
+        )
+        if configured and settings.get("share_user") and not non_interactive and command_exists("smbpasswd"):
+            recheck_nas_storage(selected)
+            log(f"Set the Samba network password for {settings['share_user']}:")
+            password_result = subprocess.run(["smbpasswd", "-a", settings["share_user"]], check=False)
+            account_ok, account_detail = samba_account_valid() if password_result.returncode == 0 else (False, "smbpasswd failed")
+            configured = password_result.returncode == 0 and account_ok
+            password_updated = configured
+            if not configured:
+                log(f"✖ Samba password/account setup failed: {account_detail}")
+        if configured:
+            configured = restart_samba_service(expected_device=selected)
+    except StorageProbeError as exc:
+        configured = report_storage_failure(exc, attempted=True, publish=True)
     if configured:
         log(f"✔ Setup complete; configuration saved to {CONFIG_FILE}")
         if password_updated:
@@ -2151,16 +2429,17 @@ def centered(lines):
     return "\n".join(indent + line for line in lines)
 
 
-def menu_mount_status():
-    detected = device_mount_points()
-    configured = os.path.realpath(MOUNT_POINT)
-    active = next((point for point in detected if os.path.realpath(point) == configured), None)
-    if active:
-        return "● mounted in NAS mode", active
-    if detected:
-        return "● mounted elsewhere", ", ".join(detected)
-    if is_mounted():
-        return "● mounted in NAS mode", MOUNT_POINT
+def menu_mount_status(device=None):
+    try:
+        if device is None:
+            device = configured_storage_device()
+    except StorageProbeError as exc:
+        return "✖ unknown", f"{exc}. {STORAGE_RECHECK}"
+    if device_mounted_at_nas(device):
+        return "● mounted in NAS mode", active_mount_point(device)
+    mounts = device_mount_points(device=device)
+    if mounts:
+        return "● mounted elsewhere", ", ".join(mounts)
     return "○ safely unmounted", f"{MOUNT_POINT} (configured)"
 
 
@@ -2176,23 +2455,33 @@ def menu_status_lines():
             "Setup        run setup" if CONFIG_STATUS == "missing" and not CONFIG_RUNTIME_ERROR else f"Config file  {CONFIG_FILE}",
             "Diagnostics  available",
         ]
-    present = device_exists()
-    mount_state, mount_location = menu_mount_status()
+    try:
+        device = configured_storage_device()
+    except StorageProbeError as exc:
+        return [
+            MENU_STORAGE_UNKNOWN,
+            f"Details      {exc}",
+            "Sharing      not verified",
+            "Space        unknown",
+            "Retry status or doctor.",
+            "Do not disconnect until verified.",
+        ]
+    mount_state, mount_location = menu_mount_status(device)
     try:
         enabled = enabled_shares()
         enabled_count = len(enabled)
         share_detail = f"{enabled_count} enabled share(s)"
-        sharing_text = "○ no shares enabled" if enabled_count == 0 else ("● sharing online" if nasberry_sharing_online(enabled) else "○ sharing offline")
+        sharing_text = "○ no shares enabled" if enabled_count == 0 else ("● sharing online" if nasberry_sharing_online(enabled, device=device) else "○ sharing offline")
     except ShareConfigError:
         share_detail = "share config error"
         sharing_text = "✖ share config error"
     return [
-        f"Storage      {'● present' if present else '○ missing'}   {mount_state}",
+        f"Storage      ● present   {mount_state}",
         f"Sharing      {sharing_text}   {share_detail}",
         f"Mount point  {mount_location}",
         f"Share user   {SHARE_USER or 'not configured'}",
         "Share mode   Multiple shared folders",
-        f"Space        {disk_usage()}",
+        f"Space        {disk_usage(device)}",
     ]
 
 
@@ -2215,7 +2504,7 @@ class DashboardStatusCache:
         self.refreshed_at = None
 
 
-def compact_menu(actions, selected, width, height):
+def compact_menu(actions, selected, width, height, *, storage_unknown=False):
     tiny = height <= len(actions) + 3
     lines = [styled(centered_line(f"NASBERRY v{APP_VERSION}", width), "1", "36")]
     if not tiny:
@@ -2228,6 +2517,10 @@ def compact_menu(actions, selected, width, height):
     help_text = "↑/↓ Navigate  Enter Select  1–9 Shortcut  Q Exit"
     if tiny:
         help_text = "↑/↓ Enter  1–9  Q"
+    if storage_unknown:
+        help_text = "Storage unknown · Do not disconnect"
+        if width < len(help_text):
+            help_text = "UNKNOWN: DON'T EJECT"
     lines.append(centered_line(help_text, width))
     return centered(lines)
 
@@ -2260,7 +2553,10 @@ def render_menu(actions, selected=0, status_lines=None):
     width = terminal_width()
     height = terminal_height()
     if width < 40 or height < len(actions) + 6:
-        return compact_menu(actions, selected, width, height)
+        return compact_menu(
+            actions, selected, width, height,
+            storage_unknown=bool(status_lines and status_lines[0] == MENU_STORAGE_UNKNOWN),
+        )
 
     status_lines = status_lines if status_lines is not None else menu_status_lines()
     full = menu_frame(actions, selected, width, status_lines, compact=False)
@@ -2269,7 +2565,10 @@ def render_menu(actions, selected=0, status_lines=None):
     compact = menu_frame(actions, selected, width, status_lines, compact=True)
     if len(compact.splitlines()) <= height:
         return compact
-    return compact_menu(actions, selected, width, height)
+    return compact_menu(
+        actions, selected, width, height,
+        storage_unknown=bool(status_lines and status_lines[0] == MENU_STORAGE_UNKNOWN),
+    )
 
 
 def read_menu_key():
@@ -2427,26 +2726,40 @@ def status():
             print(f"Next step     : {fix}")
         return False
     try:
+        device = configured_storage_device()
+    except StorageProbeError as exc:
+        device = None
+        problem = str(exc)
+    try:
         enabled = enabled_shares()
         share_count = str(len(enabled))
-        sharing_online = nasberry_sharing_online(enabled)
-        sharing_text = "no shares enabled" if not enabled else ("sharing online" if sharing_online else "sharing offline")
+        sharing_online = device is not None and nasberry_sharing_online(enabled, device=device)
+        if device is None:
+            sharing_text = "not verified"
+        else:
+            sharing_text = "no shares enabled" if not enabled else ("sharing online" if sharing_online else "sharing offline")
     except ShareConfigError as exc:
         enabled = None
         sharing_online = False
         share_count = f"configuration error: {exc}"
         sharing_text = "share config error"
-    print(f"Storage device : {DEVICE} ({'present' if device_exists() else 'missing'})")
-    mount_point = active_mount_point()
-    print(f"Mount state    : {storage_mount_state_label()}")
+    print(f"Storage device : {DEVICE} ({'present' if device is not None else 'unverified'})")
+    print(f"Mount state    : {storage_mount_state_label(device) if device is not None else 'unknown'}")
     print(f"File sharing   : {sharing_text}")
     print("Share mode     : Multiple shared folders")
     print(f"Enabled shares : {share_count}")
-    print(f"Disk space     : {disk_usage()}")
+    print(f"Disk space     : {disk_usage(device) if device is not None else 'unknown'}")
+    mount_point = active_mount_point(device) if device is not None else ""
     print(f"Mount point    : {mount_point or MOUNT_POINT}")
     print(f"Share user     : {SHARE_USER or 'not configured'}")
+    if device is None:
+        print(f"Details        : {problem}")
+        print(f"Next step      : {STORAGE_RECHECK}")
+        return False
     if enabled and sharing_online:
-        print_connection_info()
+        print_connection_info(enabled)
+    return True
+
 
 def storage_info():
     if not config_ready():
@@ -2456,14 +2769,20 @@ def storage_info():
         if fix:
             print(f"Next step           : {fix}")
         return False
-    active = active_mount_point()
     print(f"Storage device      : {DEVICE}")
-    print(f"Device              : {'present' if device_exists() else 'missing'}")
-    print(f"Filesystem          : {storage_filesystem() or 'unknown'}")
-    print(f"Mount state         : {storage_mount_state_label()}")
-    print(f"Active mount point  : {active or '-'}")
+    try:
+        device = configured_storage_device()
+    except StorageProbeError as exc:
+        print(f"Mount state         : unknown ({exc})")
+        print(f"Next step           : {STORAGE_RECHECK}")
+        return False
+    print("Device              : present")
+    print(f"Filesystem          : {storage_filesystem(device)}")
+    print(f"Mount state         : {storage_mount_state_label(device)}")
+    print(f"Active mount point  : {active_mount_point(device) or '-'}")
     print(f"Nasberry mount point: {MOUNT_POINT}")
-    print(f"Disk space          : {disk_usage()}")
+    print(f"Disk space          : {disk_usage(device)}")
+    return True
 
 
 def protected(action):
@@ -2587,8 +2906,8 @@ def main():
     def guarded(operation, action):
         return require_valid_config(operation) and action()
     commands = {
-        "status": lambda: (status() or True),
-        "storage": lambda: (storage_info() or True),
+        "status": status,
+        "storage": storage_info,
         "online": lambda: guarded("start sharing", lambda: protected(start_share)),
         "offline": lambda: guarded("stop sharing", lambda: protected(lambda: stop_share() and unmount_storage())),
         "mount": lambda: guarded("mount storage", mount_storage),

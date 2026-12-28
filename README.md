@@ -209,7 +209,11 @@ Create or configure your Samba share user.
 
 Enable network sharing through the dashboard.
 
+If storage status is **unknown**, Nasberry has not verified the configured drive or its mounts. Retry `sudo nasberry status` or `sudo nasberry doctor` and leave the drive connected until disconnection is verified. In the state file, `MOUNT_STATE=unknown`, `MOUNTED=unknown`, and `SHARED=unknown` represent missing evidence and cannot establish safe removal or active sharing.
+
 ### 6. Connect From Another Device
+
+Nasberry displays connection hints for each enabled share and local IPv4 address, including whether each share is read-only or read-write. These addresses do not verify client connectivity or login.
 
 Windows:
 

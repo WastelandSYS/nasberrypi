@@ -2,6 +2,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,13 @@ from unittest import mock
 SPEC = importlib.util.spec_from_file_location("nasberrypi", Path(__file__).parents[1] / "nasberrypi.py")
 nasberrypi = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(nasberrypi)
+
+
+def storage_fixture(*points, path="/dev/nas-test", fstype="ext4", uuid="nas-test-uuid", **fields):
+    return {
+        "path": path, "type": "part", "fstype": fstype, "uuid": uuid,
+        "mountpoints": list(points), **fields,
+    }
 
 
 class NasberryTests(unittest.TestCase):
@@ -132,6 +140,608 @@ class NasberryTests(unittest.TestCase):
    read only = no
 {nasberrypi.NASBERRY_SAMBA_END}
 """
+
+    def test_r01_c01_contradictory_positive_mount_is_not_authority(self):
+        n = nasberrypi
+        with mock.patch.object(n, "DEVICE", "/dev/nas-test"), \
+             mock.patch.object(n, "lsblk_devices", return_value=[storage_fixture(n.MOUNT_POINT)]), \
+             mock.patch.object(n, "is_mounted", return_value=False), \
+             mock.patch.object(n, "run") as command, mock.patch.object(n, "write_state") as state, \
+             mock.patch.object(n, "ensure_mount_point") as mount_dir, \
+             mock.patch.object(n, "ensure_public_folder") as folders, \
+             mock.patch.object(n, "enabled_shares", return_value=[n.default_share()]), \
+             mock.patch.object(n, "service_exists", return_value=True), \
+             mock.patch.object(n, "share_user_preflight", return_value=True), \
+             mock.patch.object(n, "service_active") as service, mock.patch("builtins.print") as output:
+            with self.assertRaisesRegex(n.StorageProbeError, "disagree"):
+                n.storage_mount_state()
+            state.assert_not_called()
+            for operation in (n.mount_storage, n.unmount_storage, n.start_share):
+                with self.subTest(operation=operation.__name__):
+                    self.assertFalse(operation())
+            self.assertEqual(state.call_args_list, [mock.call(None, None)] * 3)
+        for action in (command, mount_dir, folders, service):
+            action.assert_not_called()
+        rendered = "\n".join(call.args[0] for call in output.call_args_list)
+        self.assertIn("Storage state unknown", rendered)
+        self.assertNotIn("already mounted", rendered)
+        self.assertNotIn("safely unmounted", rendered)
+
+    def test_r01_c01_start_refuses_replacement_before_folder_mutations(self):
+        n = nasberrypi
+        a = storage_fixture(n.MOUNT_POINT)
+        replacement = storage_fixture(n.MOUNT_POINT, path="/dev/nas-replacement", uuid="replacement")
+        with mock.patch.object(n, "SHARE_USER", "test-user"), \
+             mock.patch.object(n, "enabled_shares", return_value=[n.default_share()]), \
+             mock.patch.object(n, "service_exists", return_value=True), \
+             mock.patch.object(n, "share_user_preflight", return_value=True), \
+             mock.patch.object(n, "configured_storage_device", side_effect=[a, replacement, replacement]) as probe, \
+             mock.patch.object(n.pwd, "getpwnam", return_value=mock.Mock(pw_uid=123, pw_gid=456)), \
+             mock.patch.object(n, "load_shares", return_value=[n.default_share()]), \
+             mock.patch.object(n, "validate_share", return_value=(True, "valid")), \
+             mock.patch.object(Path, "is_symlink", return_value=False), \
+             mock.patch.object(Path, "stat", return_value=mock.Mock(st_uid=123, st_mode=0o775)), \
+             mock.patch.object(Path, "mkdir") as mkdir, mock.patch.object(n.os, "chown") as chown, \
+             mock.patch.object(n.os, "chmod") as chmod, mock.patch.object(n, "run") as run, \
+             mock.patch.object(n, "samba_config_valid", return_value=(True, "valid")) as samba, \
+             mock.patch.object(n, "write_state") as state, mock.patch("builtins.print") as output:
+            self.assertFalse(n.start_share())
+        self.assertEqual(probe.call_count, 2)
+        for action in (mkdir, chown, chmod, run, samba):
+            action.assert_not_called()
+        state.assert_called_once_with(None, None)
+        rendered = "\n".join(call.args[0] for call in output.call_args_list)
+        self.assertIn("Storage state unknown", rendered)
+        self.assertIn("identity changed", rendered)
+        self.assertNotIn("Operation attempted", rendered)
+
+    def test_r01_c01_setup_and_repair_keep_selected_identity_across_stages(self):
+        n = nasberrypi
+        a = storage_fixture(n.MOUNT_POINT)
+        replacement = storage_fixture(n.MOUNT_POINT, path="/dev/nas-replacement", uuid="replacement")
+        for workflow in ("setup", "repair"):
+            for stage, observations, mutations, configures, success in (
+                ("layout", [replacement], 0, False, False),
+                ("shares", [a, replacement], 3, False, False),
+                ("configure", [a, a, n.StorageProbeError("scan failed")], 4, False, False),
+                ("restart", [a, a, a, replacement], 4, True, False),
+                ("stable", [a] * 5, 4, True, True),
+            ):
+                with self.subTest(workflow=workflow, stage=stage), contextlib.ExitStack() as stack:
+                    def patch(name, **kwargs):
+                        return stack.enter_context(mock.patch.object(n, name, **kwargs))
+
+                    config = n.default_config()
+                    patch("settings", new=config["nasberry"])
+                    patch("SHARE_USER", new="test-user")
+                    stack.enter_context(mock.patch.object(n.os, "geteuid", return_value=0))
+                    stack.enter_context(mock.patch.object(n.pwd, "getpwnam", return_value=mock.Mock(pw_uid=123, pw_gid=456)))
+                    patch("choose_device", return_value=a)
+                    for check in ("setup_preflight", "setup_share_config_preflight", "ensure_default_shares_file",
+                                  "share_config_preflight", "publish_config_from_disk", "share_user_preflight",
+                                  "migrate_missing_legacy_shares_file", "samba_config_preflight",
+                                  "service_exists", "service_active"):
+                        patch(check, return_value=True)
+                    patch("save_config")
+                    mount = patch("mount_storage", return_value=True)
+                    probe = patch("configured_storage_device", side_effect=([a] if workflow == "repair" else []) + observations)
+                    patch("load_shares", return_value=[n.default_share()])
+                    patch("validate_share", return_value=(True, "valid"))
+                    stack.enter_context(mock.patch.object(Path, "is_symlink", return_value=False))
+                    stack.enter_context(mock.patch.object(Path, "stat", return_value=mock.Mock(st_uid=123, st_mode=0o775)))
+                    mkdir = stack.enter_context(mock.patch.object(Path, "mkdir"))
+                    chown = stack.enter_context(mock.patch.object(n.os, "chown"))
+                    chmod = stack.enter_context(mock.patch.object(n.os, "chmod"))
+                    configure = patch("configure_samba_share", return_value=True)
+                    run = patch("run", return_value=mock.Mock(returncode=0))
+                    state = patch("write_state")
+                    output = stack.enter_context(mock.patch("builtins.print"))
+                    if workflow == "setup":
+                        self.assertIs(n.setup(non_interactive=True, skip_pin=True, share_user_arg="test-user"), success)
+                    else:
+                        self.assertIs(n.repair_samba_share(), success)
+                    mount.assert_called_once_with(repair_permissions=True, confirm_external_move=workflow == "repair", expected_device=a)
+                    self.assertEqual(probe.call_count, len(observations) + int(workflow == "repair"))
+                    for mutation in (mkdir, chown, chmod):
+                        self.assertEqual(mutation.call_count, mutations)
+                    self.assertEqual(configure.call_count, int(configures))
+                    if success:
+                        run.assert_called_once_with(n.sudo_cmd("systemctl", "restart", n.SAMBA_SERVICE))
+                        state.assert_called_once_with(a, True)
+                    else:
+                        run.assert_not_called()
+                        state.assert_called_once_with(None, None)
+                        rendered = "\n".join(call.args[0] for call in output.call_args_list)
+                        self.assertIn("Operation attempted, result unverified", rendered)
+
+    def test_r01_c01_compact_eject_warning_fits_24_columns(self):
+        n = nasberrypi
+        with mock.patch.object(n, "terminal_size", return_value=os.terminal_size((24, 14))):
+            frame = n.render_menu(self.dashboard_actions(), selected=9, status_lines=[n.MENU_STORAGE_UNKNOWN])
+        self.assertIn("UNKNOWN: DON'T EJECT", frame)
+        self.assertIn("❯ Q Exit", frame)
+        self.assertTrue(all(len(line) <= 24 for line in frame.splitlines()))
+
+    def test_r01_lsblk_probe_failures_are_distinct_from_empty_scan(self):
+        launch_errors = [OSError("launch failed"), subprocess.TimeoutExpired(["lsblk"], 30)]
+        cases = [
+            (False, None), (True, (1, "", "\x1b[31mnot a status")), (True, (0, "{", "")),
+            (True, (0, "[]", "")), (True, (0, "{}", "")),
+            (True, (0, '{"blockdevices":{}}', "")),
+            (True, (0, '{"blockdevices":[null]}', "")),
+            (True, (0, '{"blockdevices":[{"type":"disk","children":{}}]}', "")),
+        ]
+        for available, response in cases:
+            with self.subTest(response=response), \
+                 mock.patch.object(nasberrypi, "command_exists", return_value=available), \
+                 mock.patch.object(nasberrypi, "run", return_value=mock.Mock(
+                     returncode=response[0], stdout=response[1], stderr=response[2]
+                 ) if response else None):
+                with self.assertRaises(nasberrypi.StorageProbeError):
+                    nasberrypi.lsblk_devices()
+        for error in launch_errors:
+            with self.subTest(error=type(error)), \
+                 mock.patch.object(nasberrypi, "command_exists", return_value=True), \
+                 mock.patch.object(nasberrypi.subprocess, "run", side_effect=error), \
+                 mock.patch("builtins.print"):
+                with self.assertRaises(nasberrypi.StorageProbeError):
+                    nasberrypi.lsblk_devices()
+        with mock.patch.object(nasberrypi, "command_exists", return_value=True), \
+             mock.patch.object(nasberrypi, "run", return_value=mock.Mock(
+                 returncode=0, stdout='{"blockdevices":[]}'
+             )):
+            self.assertEqual(nasberrypi.detect_storage_devices(), [])
+
+    def test_r01_probe_rejects_missing_or_invalid_mount_evidence(self):
+        missing = storage_fixture()
+        del missing["mountpoints"]
+        for record in (missing, {**missing, "mountpoints": None},
+                       {**missing, "mountpoints": "/mnt/nasberry"},
+                       storage_fixture(42), storage_fixture("relative"), storage_fixture("/bad\x1b[2J"),
+                       storage_fixture("/media/dup", "/media/dup")):
+            with self.subTest(record=record), \
+                 mock.patch.object(nasberrypi, "command_exists", return_value=True), \
+                 mock.patch.object(nasberrypi, "run", return_value=mock.Mock(
+                     returncode=0, stdout=json.dumps({"blockdevices": [record]})
+                 )):
+                with self.assertRaisesRegex(nasberrypi.StorageProbeError, "mountpoints"):
+                    nasberrypi.lsblk_devices()
+
+    def test_r01_probe_keeps_nested_partitions_and_excludes_system_storage(self):
+        target = storage_fixture(None, fstype="exfat")
+        records = [
+            {"type": "disk", "path": "/dev/usb", "rm": True, "children": [target]},
+            storage_fixture("/", path="/dev/root"),
+            storage_fixture("/home", path="/dev/home"),
+            storage_fixture("/boot/firmware", path="/dev/boot"),
+            storage_fixture("/boot", path="/dev/boot-old"),
+            storage_fixture("[SWAP]", path="/dev/swap", fstype="swap"),
+            storage_fixture(path="/dev/zram0", fstype="ext4"),
+            {"type": "disk", "path": "/dev/empty", "fstype": None},
+        ]
+        with mock.patch.object(nasberrypi, "command_exists", return_value=True), \
+             mock.patch.object(nasberrypi, "run", return_value=mock.Mock(
+                 returncode=0, stdout=json.dumps({"blockdevices": records})
+             )), mock.patch.object(nasberrypi, "is_mounted", return_value=False), \
+             mock.patch.object(nasberrypi, "DEVICE", "/dev/disk/by-uuid/nas-test-uuid"), \
+             mock.patch.object(nasberrypi.os.path, "realpath", side_effect=lambda path: (
+                 "/dev/nas-test" if path == "/dev/disk/by-uuid/nas-test-uuid" else path
+             )):
+            self.assertEqual(nasberrypi.detect_storage_devices(), [{**target, "removable": True}])
+            self.assertEqual(nasberrypi.device_mount_points(), [])
+            self.assertEqual(nasberrypi.storage_filesystem(), "exfat")
+            for path in ("/dev/root", "/dev/home", "/dev/boot", "/dev/boot-old", "/dev/swap",
+                         "/dev/zram0", "/dev/empty", "/dev/absent"):
+                with self.subTest(path=path), self.assertRaisesRegex(nasberrypi.StorageProbeError, "not detected"):
+                    nasberrypi.device_mount_points(path)
+
+    def test_r01_mount_evidence_distinguishes_external_occupied_and_nas(self):
+        n = nasberrypi
+        for points, occupied, expected in [
+            ([], False, "safely_unmounted"),
+            (["/media/nas-test"], False, "mounted_elsewhere"),
+            ([n.MOUNT_POINT], True, "mounted_nas"),
+            ([], True, None),
+            (["/media/nas-test"], True, None),
+        ]:
+            with self.subTest(points=points, occupied=occupied), \
+                 mock.patch.object(n, "DEVICE", "/dev/nas-test"), \
+                 mock.patch.object(n, "is_mounted", return_value=occupied), \
+                 mock.patch.object(n, "lsblk_devices", return_value=[storage_fixture(*points)]):
+                if expected:
+                    self.assertEqual(n.storage_mount_state(), expected)
+                else:
+                    with self.assertRaisesRegex(n.StorageProbeError, "occupied"):
+                        n.storage_mount_state()
+
+    def test_r01_conflicting_device_evidence_is_not_mount_authority(self):
+        n = nasberrypi
+        cases = [
+            [storage_fixture(), storage_fixture()],
+            [storage_fixture(n.MOUNT_POINT), storage_fixture(n.MOUNT_POINT, path="/dev/other")],
+        ]
+        for records in cases:
+            with self.subTest(records=records), mock.patch.object(n, "DEVICE", "/dev/nas-test"), \
+                 mock.patch.object(n, "command_exists", return_value=True), \
+                 mock.patch.object(n, "is_mounted", return_value=False), \
+                 mock.patch.object(n, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps({"blockdevices": records}))):
+                with self.assertRaisesRegex(n.StorageProbeError, "ambiguous|conflicting"):
+                    n.device_mount_points()
+
+    def test_r01_cli_unknown_is_nonzero_read_only_and_sanitized(self):
+        n = nasberrypi
+        for command in ("status", "storage", "doctor"):
+            with self.subTest(command=command), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(sys, "argv", ["nasberry", command]))
+                stack.enter_context(mock.patch.object(n, "command_exists", return_value=True))
+                run = stack.enter_context(mock.patch.object(n, "run", return_value=mock.Mock(
+                    returncode=1, stderr="\x1b[2Jjunk"
+                )))
+                stack.enter_context(mock.patch.object(n, "load_shares", return_value=[n.default_share()]))
+                for name in ("samba_config_valid", "samba_account_valid"):
+                    stack.enter_context(mock.patch.object(n, name, return_value=(True, "independent check")))
+                blocked = [stack.enter_context(mock.patch.object(n, name)) for name in (
+                    "write_state", "save_config", "save_shares", "configure_samba_share", "mount_storage",
+                    "unmount_storage", "restart_samba_service", "migrate_missing_legacy_shares_file",
+                    "print_connection_info", "ensure_share_folders",
+                )]
+                output = stack.enter_context(mock.patch("builtins.print"))
+                self.assertIs(n.main(), False)
+                self.assertEqual(run.call_count, 2 if command == "doctor" else 1)
+                self.assertEqual(run.call_args_list[0].args[0][0], "lsblk")
+                self.assertTrue(all(call.args[0][0] in {"lsblk", "systemctl"} for call in run.call_args_list))
+                for action in blocked:
+                    action.assert_not_called()
+            rendered = "\n".join(call.args[0] for call in output.call_args_list)
+            self.assertIn("unknown", rendered)
+            self.assertIn("do not disconnect", rendered)
+            for invalid in ("safely unmounted", "sharing online", "sharing offline", "0.0G", "\x1b[2J"):
+                self.assertNotIn(invalid, rendered)
+
+    def test_r01_dashboard_replaces_stale_healthy_status_and_recovers(self):
+        n = nasberrypi
+        probe_error = n.StorageProbeError("lsblk scan failed")
+        mounted = storage_fixture(n.MOUNT_POINT)
+        with mock.patch.object(n, "configured_storage_device", side_effect=[mounted, probe_error, mounted]) as probe, \
+             mock.patch.object(n, "enabled_shares", return_value=[n.default_share()]), \
+             mock.patch.object(n, "service_active", return_value=True), \
+             mock.patch.object(n.shutil, "disk_usage", return_value=mock.Mock(free=2**30, total=2**31)), \
+             mock.patch.object(n, "write_state") as state:
+            cache = n.DashboardStatusCache(ttl=1, clock=mock.Mock(side_effect=[0, 0.1, 1, 1.1, 2]))
+            healthy = cache.get()
+            self.assertIn("sharing online", "\n".join(healthy))
+            self.assertIs(cache.get(), healthy)
+            unknown = cache.get()
+            rendered = "\n".join(unknown)
+            self.assertIn("unknown", rendered)
+            self.assertIn("Do not disconnect", rendered)
+            self.assertNotIn("online", rendered)
+            self.assertNotIn("safely unmounted", rendered)
+            self.assertIs(cache.get(), unknown)
+            self.assertEqual(cache.get(), healthy)
+        self.assertEqual(probe.call_count, 3)
+        state.assert_not_called()
+
+    def test_r01_compact_dashboard_keeps_unknown_storage_visible(self):
+        n = nasberrypi
+        with mock.patch.object(n, "configured_storage_device", side_effect=n.StorageProbeError("no scan")), \
+             mock.patch.object(n, "terminal_size", return_value=os.terminal_size((39, 15))):
+            lines = n.menu_status_lines()
+            frame = n.render_menu(self.dashboard_actions(), status_lines=lines)
+        self.assertIn("Storage unknown", frame)
+        self.assertIn("Do not disconnect", frame)
+        self.assertIn("Q Exit", frame)
+        self.assertTrue(all(len(line) <= 39 for line in frame.splitlines()))
+
+    def test_r01_dashboard_unknown_storage_allows_exit_and_terminal_cleanup(self):
+        n = nasberrypi
+        output = self.FakeOutput()
+        with mock.patch.object(n, "configured_storage_device", side_effect=n.StorageProbeError("no scan")), \
+             mock.patch.object(n.sys, "stdin", self.FakeTTY("q")), \
+             mock.patch.object(n.sys, "stdout", output), \
+             mock.patch.dict(os.environ, {"TERM": "dumb"}), \
+             mock.patch.object(n.termios, "tcgetattr", return_value=["original"]), \
+             mock.patch.object(n.tty, "setcbreak"), mock.patch.object(n.termios, "tcsetattr") as restore, \
+             mock.patch.object(n, "draw_screen") as draw, mock.patch.object(n, "show_menu_exit"), \
+             mock.patch.dict(n.state, {"running": True}):
+            n.menu()
+        self.assertIn("unknown", draw.call_args.args[0])
+        restore.assert_called_once_with(7, n.termios.TCSAFLUSH, ["original"])
+        self.assertEqual(output.writes[-2:], ["\033[?25h", "\033[?1049l"])
+
+    def test_r01_unmount_probe_failure_never_mutates_or_claims_disconnection(self):
+        n = nasberrypi
+        with mock.patch.object(n, "configured_storage_device", side_effect=n.StorageProbeError("device absent")), \
+             mock.patch.object(n, "run") as run, mock.patch.object(n, "stop_share") as stop, \
+             mock.patch.object(n, "write_state") as state, mock.patch("builtins.print") as output:
+            self.assertFalse(n.unmount_storage())
+        run.assert_not_called()
+        stop.assert_not_called()
+        state.assert_called_once_with(None, None)
+        rendered = "\n".join(call.args[0] for call in output.call_args_list)
+        self.assertIn("do not disconnect", rendered)
+        self.assertNotIn("already unmounted", rendered)
+
+    def test_r01_unmount_requires_fresh_verified_same_device_after_command(self):
+        n = nasberrypi
+        mounted = storage_fixture(n.MOUNT_POINT)
+        for observed, success, message in [
+            (n.StorageProbeError("lsblk failed"), False, "attempted, result unverified"),
+            (storage_fixture(uuid="replacement"), False, "attempted, result unverified"),
+            (mounted, False, "Unmount failed"),
+            (storage_fixture(None), True, "Storage safely unmounted"),
+        ]:
+            with self.subTest(observed=observed), \
+                 mock.patch.object(n, "configured_storage_device", side_effect=[mounted, observed]), \
+                 mock.patch.object(n, "service_active", return_value=False), \
+                 mock.patch.object(n, "time"), mock.patch.object(n, "run", return_value=mock.Mock(returncode=0, stderr="")) as run, \
+                 mock.patch.object(n, "write_state") as state, mock.patch("builtins.print") as output:
+                self.assertIs(n.unmount_storage(), success)
+            run.assert_called_once_with(n.sudo_cmd("umount", n.MOUNT_POINT))
+            rendered = "\n".join(call.args[0] for call in output.call_args_list)
+            self.assertIn(message, rendered)
+            if not success:
+                self.assertNotIn("✔ Storage safely unmounted", rendered)
+                self.assertIn("disconnect", rendered)
+            if message.startswith("attempted"):
+                state.assert_called_once_with(None, None)
+                self.assertIn("blindly", rendered)
+            else:
+                state.assert_called_once_with(observed, False)
+
+    def test_r01_unmount_known_already_unmounted_is_a_verified_noop(self):
+        n = nasberrypi
+        observed = storage_fixture(None)
+        with mock.patch.object(n, "configured_storage_device", return_value=observed) as probe, \
+             mock.patch.object(n, "run") as run, mock.patch.object(n, "service_active", return_value=False), \
+             mock.patch.object(n, "write_state") as state, mock.patch("builtins.print"):
+            self.assertTrue(n.unmount_storage())
+        probe.assert_called_once_with()
+        run.assert_not_called()
+        state.assert_called_once_with(observed, False)
+
+    def test_r01_external_consent_is_required_and_does_not_apply_to_changed_mount(self):
+        n = nasberrypi
+        initial = storage_fixture("/media/nas-test")
+        for action in (n.unmount_storage, n.cleanup_other_mounts):
+            for answer in ("no", "yes"):
+                with self.subTest(action=action.__name__, answer=answer), \
+                     mock.patch.object(n, "configured_storage_device", side_effect=[initial, storage_fixture("/media/changed")]) as probe, \
+                     mock.patch.object(n, "run") as run, mock.patch.object(n, "stop_share") as stop, \
+                     mock.patch.object(n, "service_active", return_value=False), \
+                     mock.patch.object(n, "write_state"), mock.patch("builtins.input", return_value=answer), \
+                     mock.patch.object(n.sys, "stdin", self.FakeTTY()), mock.patch("builtins.print"):
+                    self.assertFalse(action())
+                self.assertEqual(probe.call_count, 1 if answer == "no" else 2)
+                run.assert_not_called()
+                stop.assert_not_called()
+
+    def test_r01_disk_usage_does_not_measure_an_unverified_path(self):
+        n = nasberrypi
+        with mock.patch.object(n, "configured_storage_device", side_effect=n.StorageProbeError("no scan")), \
+             mock.patch.object(n.shutil, "disk_usage") as usage:
+            self.assertIn("Unknown: no scan", n.disk_usage())
+        usage.assert_not_called()
+
+    def test_r01_mount_start_and_folder_operations_fail_closed_on_unknown(self):
+        n = nasberrypi
+        for action in (n.mount_storage, n.start_share, n.ensure_share_folders, n.ensure_storage_layout, n.restart_samba_service):
+            with self.subTest(action=action.__name__), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(n, "SHARE_USER", "test-user"))
+                stack.enter_context(mock.patch.object(n, "configured_storage_device", side_effect=n.StorageProbeError("bad mount evidence")))
+                stack.enter_context(mock.patch.object(n, "enabled_shares", return_value=[n.default_share()]))
+                stack.enter_context(mock.patch.object(n, "share_user_preflight", return_value=True))
+                stack.enter_context(mock.patch.object(n, "service_exists", return_value=True))
+                state = stack.enter_context(mock.patch.object(n, "write_state"))
+                blocked = [stack.enter_context(mock.patch.object(n, name)) for name in (
+                    "ensure_mount_point", "cleanup_other_mounts", "stop_share", "run", "configure_samba_share",
+                )]
+                blocked.append(stack.enter_context(mock.patch.object(Path, "mkdir")))
+                stack.enter_context(mock.patch("builtins.print"))
+                self.assertFalse(action())
+                for call in blocked:
+                    call.assert_not_called()
+                state.assert_called_once_with(None, None)
+
+    def test_r01_mount_unknown_filesystem_does_not_use_unix_permission_defaults(self):
+        n = nasberrypi
+        with mock.patch.object(n, "DEVICE", "/dev/nas-test"), \
+             mock.patch.object(n, "command_exists", return_value=True), \
+             mock.patch.object(n, "is_mounted", return_value=False), \
+             mock.patch.object(n, "run", return_value=mock.Mock(
+                 returncode=0, stdout=json.dumps({"blockdevices": [storage_fixture(None, fstype=None)]})
+             )) as run, mock.patch.object(n, "ensure_mount_point") as mkdir, \
+             mock.patch.object(n, "write_state") as state, mock.patch("builtins.print"):
+            self.assertFalse(n.mount_storage())
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][0], "lsblk")
+        mkdir.assert_not_called()
+        state.assert_called_once_with(None, None)
+
+    def test_r01_start_does_not_share_after_unverified_mount(self):
+        n = nasberrypi
+        with mock.patch.object(n, "configured_storage_device", side_effect=[
+            storage_fixture(), storage_fixture(), storage_fixture(), n.StorageProbeError("mount verification failed")
+        ]), mock.patch.object(n, "ensure_mount_point", return_value=True), \
+             mock.patch.object(n, "enabled_shares", return_value=[n.default_share()]), \
+             mock.patch.object(n, "share_user_preflight", return_value=True), \
+             mock.patch.object(n, "service_exists", return_value=True), \
+             mock.patch.object(n, "run", return_value=mock.Mock(returncode=0)) as run, \
+             mock.patch.object(n, "time"), mock.patch.object(n, "ensure_public_folder") as folders, \
+             mock.patch.object(n, "write_state") as state, mock.patch("builtins.print") as output:
+            self.assertFalse(n.start_share())
+        run.assert_called_once_with(n.sudo_cmd("mount", n.DEVICE, n.MOUNT_POINT))
+        state.assert_called_once_with(None, None)
+        folders.assert_not_called()
+        self.assertIn("attempted, result unverified", "\n".join(call.args[0] for call in output.call_args_list))
+
+    def test_r01_successful_start_uses_verified_storage_and_enabled_share_list(self):
+        n = nasberrypi
+        mounted = storage_fixture(n.MOUNT_POINT)
+        enabled = [n.default_share()]
+        with mock.patch.object(n, "configured_storage_device", return_value=mounted), \
+             mock.patch.object(n, "enabled_shares", return_value=enabled) as load, \
+             mock.patch.object(n, "share_user_preflight", return_value=True), \
+             mock.patch.object(n, "service_exists", return_value=True), \
+             mock.patch.object(n, "service_active", return_value=True), \
+             mock.patch.object(n, "run", return_value=mock.Mock(returncode=0)) as run, \
+             mock.patch.object(n, "time"), mock.patch.object(n, "ensure_public_folder", return_value=True), \
+             mock.patch.object(n, "samba_config_valid", return_value=(True, "valid")), \
+             mock.patch.object(n, "mount_storage") as mount, \
+             mock.patch.object(n, "print_connection_info") as addresses, \
+             mock.patch.object(n, "write_state") as state, mock.patch("builtins.print"):
+            self.assertTrue(n.start_share())
+        mount.assert_not_called()
+        run.assert_called_once_with(n.sudo_cmd("systemctl", "start", n.SAMBA_SERVICE))
+        load.assert_called_once_with()
+        addresses.assert_called_once_with(enabled)
+        state.assert_called_once_with(mounted, True)
+
+    def test_r01_permission_remount_does_not_retry_or_restore_on_unknown(self):
+        n = nasberrypi
+        mounted = storage_fixture(n.MOUNT_POINT, fstype="exfat")
+        with mock.patch.object(n, "configured_storage_device", side_effect=[
+            mounted, mounted, n.StorageProbeError("unmount verification failed")
+        ]), mock.patch.object(n, "ensure_mount_point", return_value=True), \
+             mock.patch.object(n, "storage_mount_options", return_value=["-o", "uid=1000,gid=1000,umask=0002"]), \
+             mock.patch.object(n, "service_active", return_value=True), \
+             mock.patch.object(n, "stop_share", return_value=True) as stop, \
+             mock.patch.object(n, "restore_share_after_failed_remount") as restore, \
+             mock.patch.object(n, "run", return_value=mock.Mock(returncode=0)) as run, \
+             mock.patch.object(n, "write_state") as state, mock.patch("builtins.print"):
+            self.assertFalse(n.mount_storage(repair_permissions=True))
+        stop.assert_called_once_with()
+        restore.assert_not_called()
+        run.assert_called_once_with(n.sudo_cmd("umount", n.MOUNT_POINT))
+        state.assert_called_once_with(None, None)
+
+    def test_r01_protective_stop_and_lock_still_stop_samba_on_storage_failure(self):
+        n = nasberrypi
+        for action, expected in ((n.stop_share, True), (n.panic_lock, False)):
+            with self.subTest(action=action.__name__), \
+                 mock.patch.object(n, "configured_storage_device", side_effect=n.StorageProbeError("no storage scan")), \
+                 mock.patch.object(n, "service_exists", return_value=True), \
+                 mock.patch.object(n, "service_active", return_value=False), mock.patch.object(n, "time"), \
+                 mock.patch.object(n, "run", return_value=mock.Mock(returncode=0)) as run, \
+                 mock.patch.object(n, "write_state") as state, mock.patch("builtins.print") as output:
+                self.assertIs(action(), expected)
+            run.assert_called_once_with(n.sudo_cmd("systemctl", "stop", n.SAMBA_SERVICE))
+            self.assertTrue(all(call == mock.call(None, None) for call in state.call_args_list))
+            rendered = "\n".join(call.args[0] for call in output.call_args_list)
+            self.assertIn("Sharing offline", rendered)
+            self.assertNotIn("safely unmounted", rendered)
+
+    def test_r01_setup_and_repair_preflight_unknown_before_config_or_storage_changes(self):
+        n = nasberrypi
+        with contextlib.ExitStack() as stack:
+            for name, value in (("SHARE_USER", "nas-user"), ("share_user_preflight", True),
+                                ("command_exists", False)):
+                patcher = mock.patch.object(n, name, value) if isinstance(value, str) else mock.patch.object(n, name, return_value=value)
+                stack.enter_context(patcher)
+            stack.enter_context(mock.patch.object(n.os, "geteuid", return_value=0))
+            stack.enter_context(mock.patch.object(n, "write_state"))
+            blocked = [stack.enter_context(mock.patch.object(n, name)) for name in (
+                "run", "mount_storage", "ensure_default_shares_file", "migrate_missing_legacy_shares_file",
+                "save_config", "ensure_storage_layout", "configure_samba_share", "restart_samba_service",
+            )]
+            stack.enter_context(mock.patch("builtins.print"))
+            self.assertFalse(n.setup(non_interactive=True, skip_pin=True))
+            self.assertFalse(n.repair_samba_share())
+            for call in blocked:
+                call.assert_not_called()
+
+    def test_r01_setup_checks_selected_device_after_selection(self):
+        n = nasberrypi
+        with tempfile.TemporaryDirectory() as directory:
+            device_path = Path(directory) / "fake-device"
+            device_path.touch()
+            selected = storage_fixture(path=str(device_path))
+            with mock.patch.object(n, "choose_device", return_value=selected), \
+                 mock.patch.object(n, "MOUNT_POINT", str(Path(directory) / "mount")), \
+                 mock.patch.object(n, "SHARE_USER", "test"), mock.patch.object(n.os, "geteuid", return_value=0), \
+                 mock.patch.object(n.pwd, "getpwnam", return_value=mock.Mock()), \
+                 mock.patch.object(n, "command_exists", return_value=True), \
+                 mock.patch.object(n, "configured_storage_device", side_effect=n.StorageProbeError("selected device missing")), \
+                 mock.patch.object(n, "samba_config_preflight"), \
+                 mock.patch.object(n, "Path", side_effect=lambda path: (
+                     Path(directory) / "mock-smb.conf" if path == "/etc/samba/smb.conf" else Path(path)
+                 )), mock.patch.object(n, "ensure_default_shares_file") as bootstrap, \
+                 mock.patch.object(n, "save_config") as save, mock.patch.object(n, "mount_storage") as mount, \
+                 mock.patch("builtins.print") as output:
+                self.assertFalse(n.setup(non_interactive=True, skip_pin=True, share_user_arg="test"))
+            for call in (bootstrap, save, mount):
+                call.assert_not_called()
+            self.assertIn("selected device missing", "\n".join(call.args[0] for call in output.call_args_list))
+
+    def test_r01_state_output_uses_confirmed_observation_or_explicit_unknown(self):
+        n = nasberrypi
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(n, "configured_storage_device") as probe:
+            state_path = Path(directory) / "nested" / "state"
+            with mock.patch.object(n, "STATE_FILE", str(state_path)):
+                for device, shared, expected in (
+                    (storage_fixture(n.MOUNT_POINT), True, ("1", "1", "mounted_nas", n.MOUNT_POINT)),
+                    (storage_fixture("/media/test"), False, ("1", "0", "mounted_elsewhere", "/media/test")),
+                    (storage_fixture(None), False, ("0", "0", "safely_unmounted", "")),
+                    (None, None, ("unknown", "unknown", "unknown", "")),
+                ):
+                    n.write_state(device, shared)
+                    fields = dict(line.split("=", 1) for line in state_path.read_text().splitlines())
+                    self.assertEqual(tuple(fields[key] for key in ("MOUNTED", "SHARED", "MOUNT_STATE", "ACTIVE_MOUNT_POINT")), expected)
+                    self.assertEqual(fields["DEVICE"], n.DEVICE)
+                    self.assertEqual(fields["NAS_MOUNT_POINT"], n.MOUNT_POINT)
+                    self.assertIn("UPDATED_AT", fields)
+            with mock.patch.object(n, "STATE_FILE", str(state_path / "impossible")), mock.patch("builtins.print") as output:
+                n.write_state(None, None)
+            self.assertIn("Could not write state file", output.call_args.args[0])
+        probe.assert_not_called()
+
+    def test_r01_connection_addresses_follow_enabled_share_and_ipv4_order(self):
+        n = nasberrypi
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "shares.json"
+            path.write_text(json.dumps({"shares": [
+                {"name": "Café Media", "path": "Media", "read_only": True},
+                {"name": "Disabled", "path": "Disabled", "enabled": False},
+                {"name": "Documents", "path": "Documents"},
+            ]}))
+            with mock.patch.object(n, "SHARES_FILE", path), mock.patch.object(n, "MOUNT_POINT", directory), \
+                 mock.patch.object(n, "local_addresses", return_value=["10.0.0.3", "10.0.0.2", "10.0.0.3"]) as addresses, \
+                 mock.patch("builtins.print") as output:
+                n.print_connection_info()
+        addresses.assert_called_once_with()
+        rendered = "\n".join(call.args[0] for call in output.call_args_list)
+        self.assertIn("Café Media (read-only)", rendered)
+        self.assertIn("Documents (read-write)", rendered)
+        self.assertIn("smb://10.0.0.3/Caf%C3%A9%20Media", rendered)
+        self.assertNotIn("Public", rendered)
+        self.assertNotIn("Disabled", rendered)
+        self.assertEqual([line.strip().split(": ", 1)[1] for line in rendered.splitlines() if "Windows" in line], [
+            r"\\10.0.0.3\Café Media", r"\\10.0.0.2\Café Media",
+            r"\\10.0.0.3\Documents", r"\\10.0.0.2\Documents",
+        ])
+
+    def test_r01_connection_addresses_handle_empty_broken_unsafe_and_public_cases(self):
+        n = nasberrypi
+        for enabled, addresses, expected in [
+            ([], [], "no Nasberry shared folders"),
+            (n.ShareConfigError("bad\x1b[2J shares"), [], "Connection information unavailable"),
+            ([n.default_share()], [], "Network address unavailable"),
+            ([{**n.default_share(), "name": "Bad\u009b2J"}], ["10.0.0.1"], "cannot be displayed safely"),
+            ([n.default_share()], ["10.0.0.1"], r"\\10.0.0.1\Public"),
+        ]:
+            with self.subTest(expected=expected), \
+                 mock.patch.object(n, "enabled_shares", return_value=enabled,
+                                   side_effect=enabled if isinstance(enabled, Exception) else None) as load, \
+                 mock.patch.object(n, "local_addresses", return_value=addresses), mock.patch("builtins.print") as output:
+                n.print_connection_info()
+            load.assert_called_once_with()
+            rendered = "\n".join(call.args[0] for call in output.call_args_list)
+            self.assertIn(expected, rendered)
+            self.assertNotIn("\x1b", rendered)
+            self.assertNotIn("\u009b", rendered)
+            if expected.endswith("Public"):
+                self.assertIn("smb://10.0.0.1/Public", rendered)
 
     def test_load_config_ignores_malformed_file_and_preserves_defaults(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -280,7 +890,8 @@ class NasberryTests(unittest.TestCase):
     @mock.patch.object(nasberrypi, "lsblk_devices")
     def test_device_mount_points_resolves_device_path(self, lsblk_devices):
         lsblk_devices.return_value = [{"path": "/dev/sdb1", "mountpoints": ["/media/user/disk"]}]
-        with mock.patch.object(nasberrypi.os.path, "realpath", side_effect=lambda value: value):
+        with mock.patch.object(nasberrypi.os.path, "realpath", side_effect=lambda value: value), \
+             mock.patch.object(nasberrypi, "is_mounted", return_value=False):
             self.assertEqual(nasberrypi.device_mount_points("/dev/sdb1"), ["/media/user/disk"])
 
     def test_appliance_config_exports_default_public_with_safe_options(self):
@@ -684,9 +1295,10 @@ class NasberryTests(unittest.TestCase):
     @mock.patch.object(nasberrypi.pwd, "getpwnam")
     @mock.patch.object(nasberrypi, "lsblk_devices")
     def test_exfat_mount_options_make_share_user_owner(self, lsblk_devices, getpwnam):
-        lsblk_devices.return_value = [{"path": "/dev/sda1", "fstype": "exfat"}]
+        lsblk_devices.return_value = [storage_fixture(path="/dev/sda1", fstype="exfat")]
         getpwnam.return_value = mock.Mock(pw_uid=1000, pw_gid=1000)
-        with mock.patch.object(nasberrypi, "DEVICE", "/dev/sda1"), mock.patch.object(nasberrypi, "SHARE_USER", "kali"):
+        with mock.patch.object(nasberrypi, "DEVICE", "/dev/sda1"), mock.patch.object(nasberrypi, "SHARE_USER", "kali"), \
+             mock.patch.object(nasberrypi, "is_mounted", return_value=False):
             self.assertEqual(nasberrypi.storage_mount_options(), ["-o", "uid=1000,gid=1000,umask=0002"])
 
     @mock.patch.object(nasberrypi.pwd, "getpwnam")
@@ -1303,16 +1915,18 @@ class NasberryTests(unittest.TestCase):
             self.assertTrue(shares_file.is_symlink())
         save_shares.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "lsblk_devices", return_value=[storage_fixture()])
+    @mock.patch.object(nasberrypi, "DEVICE", "/dev/nas-test")
     @mock.patch.object(nasberrypi, "mount_storage")
     @mock.patch.object(nasberrypi, "is_mounted", return_value=True)
-    @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=False)
     @mock.patch.object(nasberrypi, "service_exists", return_value=True)
-    def test_start_share_refuses_busy_mount_point_with_wrong_device(self, _service, _nas_mount, _mounted, mount_storage):
-        mount_storage.return_value = False
+    def test_start_share_refuses_busy_mount_point_with_wrong_device(self, _service, _mounted, mount_storage, _devices):
         with mock.patch.object(nasberrypi, "enabled_shares", return_value=[nasberrypi.default_share()]), \
-             mock.patch.object(nasberrypi, "share_user_preflight", return_value=True):
+             mock.patch.object(nasberrypi, "share_user_preflight", return_value=True), \
+             mock.patch.object(nasberrypi, "write_state") as state:
             self.assertFalse(nasberrypi.start_share())
-        mount_storage.assert_called_once_with()
+        mount_storage.assert_not_called()
+        state.assert_called_once_with(None, None)
 
     def test_start_share_refuses_zero_enabled_shares_before_side_effects(self):
         with mock.patch.object(nasberrypi, "enabled_shares", return_value=[]), \
@@ -1347,6 +1961,7 @@ class NasberryTests(unittest.TestCase):
         ensure_public.assert_not_called()
         run.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     def test_read_only_and_start_paths_do_not_migrate_missing_shares(self):
         with mock.patch.object(nasberrypi, "enabled_shares", side_effect=nasberrypi.ShareConfigError("missing shares")), \
              mock.patch.object(nasberrypi, "save_shares") as save_shares, \
@@ -1376,6 +1991,7 @@ class NasberryTests(unittest.TestCase):
         mounted.assert_not_called()
         active.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     def test_doctor_does_not_migrate_missing_shares(self):
         with mock.patch.object(nasberrypi, "section_header"), \
              mock.patch.object(nasberrypi, "configuration_check", return_value=(True, "ok", "")), \
@@ -1396,6 +2012,7 @@ class NasberryTests(unittest.TestCase):
             self.assertFalse(nasberrypi.doctor())
         save_shares.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(fstype="exfat"))
     def test_mount_storage_refuses_unresolved_mount_ownership_before_side_effects(self):
         with mock.patch.object(nasberrypi, "SHARE_USER", "deleteduser"), \
              mock.patch.object(nasberrypi, "storage_mount_options", return_value=None), \
@@ -1416,6 +2033,7 @@ class NasberryTests(unittest.TestCase):
         run.assert_not_called()
         write_state.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(fstype="exfat"))
     def test_mount_storage_refuses_empty_mount_owner_before_side_effects(self):
         with mock.patch.object(nasberrypi, "SHARE_USER", ""), \
              mock.patch.object(nasberrypi, "storage_mount_options", return_value=None), \
@@ -1431,6 +2049,7 @@ class NasberryTests(unittest.TestCase):
         cleanup_other_mounts.assert_not_called()
         write_state.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(fstype="exfat"))
     def test_mount_storage_refuses_unresolved_mount_ownership_even_when_already_mounted(self):
         with mock.patch.object(nasberrypi, "SHARE_USER", "deleteduser"), \
              mock.patch.object(nasberrypi, "storage_mount_options", return_value=None), \
@@ -1451,35 +2070,35 @@ class NasberryTests(unittest.TestCase):
         run.assert_not_called()
         write_state.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", side_effect=[storage_fixture(), storage_fixture(), storage_fixture(nasberrypi.MOUNT_POINT)])
     @mock.patch.object(nasberrypi, "service_active", return_value=False)
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "ensure_mount_point", return_value=True)
     @mock.patch.object(nasberrypi, "cleanup_other_mounts", return_value=True)
     @mock.patch.object(nasberrypi, "is_mounted", return_value=False)
     @mock.patch.object(nasberrypi, "device_exists", return_value=True)
-    @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True)
     @mock.patch.object(nasberrypi, "storage_mount_options", return_value=[])
     @mock.patch.object(nasberrypi, "time")
     @mock.patch.object(nasberrypi, "run")
     def test_mount_storage_unix_permission_filesystem_mounts_without_uid_options(
-        self, run, _time, _options, _nas_mount, _device, _mounted, _cleanup, _ensure, _write_state, _service_active
+        self, run, _time, _options, _device, _mounted, _cleanup, _ensure, _write_state, _service_active, _observation
     ):
         run.return_value = mock.Mock(returncode=0, stderr="", stdout="")
         self.assertTrue(nasberrypi.mount_storage())
         run.assert_called_once_with(nasberrypi.sudo_cmd("mount", nasberrypi.DEVICE, nasberrypi.MOUNT_POINT))
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", side_effect=[storage_fixture(), storage_fixture(), storage_fixture(nasberrypi.MOUNT_POINT)])
     @mock.patch.object(nasberrypi, "service_active", return_value=False)
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "ensure_mount_point", return_value=True)
     @mock.patch.object(nasberrypi, "cleanup_other_mounts", return_value=True)
     @mock.patch.object(nasberrypi, "is_mounted", return_value=False)
     @mock.patch.object(nasberrypi, "device_exists", return_value=True)
-    @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True)
     @mock.patch.object(nasberrypi, "storage_mount_options", return_value=["-o", "uid=1000,gid=1000,umask=0002"])
     @mock.patch.object(nasberrypi, "time")
     @mock.patch.object(nasberrypi, "run")
     def test_mount_storage_mount_permission_filesystem_uses_uid_options(
-        self, run, _time, _options, _nas_mount, _device, _mounted, _cleanup, _ensure, _write_state, _service_active
+        self, run, _time, _options, _device, _mounted, _cleanup, _ensure, _write_state, _service_active, _observation
     ):
         run.return_value = mock.Mock(returncode=0, stderr="", stdout="")
         self.assertTrue(nasberrypi.mount_storage())
@@ -1487,6 +2106,8 @@ class NasberryTests(unittest.TestCase):
             nasberrypi.sudo_cmd("mount", "-o", "uid=1000,gid=1000,umask=0002", nasberrypi.DEVICE, nasberrypi.MOUNT_POINT)
         )
 
+    @mock.patch.object(nasberrypi, "lsblk_devices", new=lambda **kwargs: [storage_fixture()])
+    @mock.patch.object(nasberrypi, "DEVICE", "/dev/nas-test")
     @mock.patch.object(nasberrypi, "run")
     @mock.patch.object(nasberrypi, "service_active", return_value=False)
     @mock.patch.object(nasberrypi, "write_state")
@@ -1501,6 +2122,8 @@ class NasberryTests(unittest.TestCase):
             self.assertFalse(nasberrypi.mount_storage(repair_permissions=True))
         run.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "lsblk_devices", new=lambda **kwargs: [storage_fixture()])
+    @mock.patch.object(nasberrypi, "DEVICE", "/dev/nas-test")
     @mock.patch.object(nasberrypi, "service_active", return_value=False)
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "ensure_mount_point", return_value=True)
@@ -1514,6 +2137,7 @@ class NasberryTests(unittest.TestCase):
             self.assertFalse(nasberrypi.mount_storage(repair_permissions=True, confirm_external_move=True))
         cleanup.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture("/media/foo"))
     @mock.patch.object(nasberrypi, "service_active", return_value=False)
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "ensure_mount_point", return_value=True)
@@ -1524,8 +2148,9 @@ class NasberryTests(unittest.TestCase):
     ):
         with mock.patch.object(nasberrypi, "storage_mount_options", return_value=[]):
             self.assertFalse(nasberrypi.mount_storage())
-        cleanup.assert_called_once_with(confirm=True)
+        cleanup.assert_called_once_with(confirm=True, device=storage_fixture("/media/foo"))
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture("/media/foo"))
     @mock.patch.object(nasberrypi, "service_active", return_value=False)
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "ensure_mount_point", return_value=True)
@@ -1536,40 +2161,43 @@ class NasberryTests(unittest.TestCase):
     ):
         with mock.patch.object(nasberrypi, "storage_mount_options", return_value=[]):
             self.assertFalse(nasberrypi.mount_storage(repair_permissions=True, confirm_external_move=False))
-        cleanup.assert_called_once_with(confirm=False)
+        cleanup.assert_called_once_with(confirm=False, device=storage_fixture("/media/foo"))
 
-    @mock.patch.object(nasberrypi, "device_mount_points", return_value=["/media/foo"])
+    @mock.patch.object(nasberrypi, "configured_storage_device", return_value=storage_fixture("/media/foo"))
     def test_cleanup_other_mounts_decline_does_not_unmount(self, _mounts):
         with mock.patch.object(nasberrypi.sys, "stdin", self.FakeTTY("n\n", tty=True)), \
              mock.patch.object(nasberrypi, "run") as run:
             self.assertFalse(nasberrypi.cleanup_other_mounts(confirm=True))
         run.assert_not_called()
 
-    @mock.patch.object(nasberrypi, "device_mount_points", return_value=["/media/foo"])
+    @mock.patch.object(nasberrypi, "configured_storage_device", return_value=storage_fixture("/media/foo"))
     def test_cleanup_other_mounts_non_interactive_fails_closed(self, _mounts):
         with mock.patch.object(nasberrypi.sys, "stdin", self.FakeTTY(tty=False)), \
              mock.patch.object(nasberrypi, "run") as run:
             self.assertFalse(nasberrypi.cleanup_other_mounts(confirm=True))
         run.assert_not_called()
 
-    @mock.patch.object(nasberrypi, "device_mount_points", return_value=["/media/foo"])
-    def test_cleanup_other_mounts_approval_unmounts_external_location(self, _mounts):
+    @mock.patch.object(nasberrypi, "configured_storage_device", return_value=storage_fixture("/media/foo"))
+    def test_cleanup_other_mounts_approval_unmounts_external_location(self, observation):
+        observation.side_effect = [storage_fixture("/media/foo"), storage_fixture("/media/foo"), storage_fixture()]
         result = mock.Mock(returncode=0)
         with mock.patch.object(nasberrypi.sys, "stdin", self.FakeTTY("yes\n", tty=True)), \
              mock.patch.object(nasberrypi, "run", return_value=result) as run:
             self.assertTrue(nasberrypi.cleanup_other_mounts(confirm=True))
         run.assert_called_once_with(nasberrypi.sudo_cmd("umount", "/media/foo"))
 
-    @mock.patch.object(nasberrypi, "device_mount_points", return_value=["/media/foo"])
+    @mock.patch.object(nasberrypi, "configured_storage_device", return_value=storage_fixture("/media/foo"))
     def test_cleanup_other_mounts_busy_unmount_failure_stops(self, _mounts):
         result = mock.Mock(returncode=1, stderr="busy")
         with mock.patch.object(nasberrypi.sys, "stdin", self.FakeTTY("y\n", tty=True)), \
-             mock.patch.object(nasberrypi, "run", return_value=result) as run:
+             mock.patch.object(nasberrypi, "run", return_value=result) as run, \
+             mock.patch.object(nasberrypi, "write_state"), \
+             mock.patch.object(nasberrypi, "service_active", return_value=False):
             self.assertFalse(nasberrypi.cleanup_other_mounts(confirm=True))
         run.assert_called_once_with(nasberrypi.sudo_cmd("umount", "/media/foo"))
 
     def test_unmount_storage_external_mount_requires_interactive_confirmation(self):
-        with mock.patch.object(nasberrypi, "active_mount_point", return_value="/media/foo"), \
+        with mock.patch.object(nasberrypi, "configured_storage_device", return_value=storage_fixture("/media/foo")), \
              mock.patch.object(nasberrypi.sys, "stdin", self.FakeTTY(tty=False)), \
              mock.patch.object(nasberrypi, "stop_share") as stop_share, \
              mock.patch.object(nasberrypi, "run") as run, \
@@ -1583,7 +2211,7 @@ class NasberryTests(unittest.TestCase):
         write_state.assert_not_called()
 
     def test_unmount_storage_external_mount_eof_fails_closed(self):
-        with mock.patch.object(nasberrypi, "active_mount_point", return_value="/media/foo"), \
+        with mock.patch.object(nasberrypi, "configured_storage_device", return_value=storage_fixture("/media/foo")), \
              mock.patch.object(nasberrypi.sys, "stdin", self.FakeTTY(tty=True)), \
              mock.patch("builtins.input", side_effect=EOFError), \
              mock.patch.object(nasberrypi, "stop_share") as stop_share, \
@@ -1598,7 +2226,7 @@ class NasberryTests(unittest.TestCase):
         write_state.assert_not_called()
 
     def test_unmount_storage_external_mount_decline_does_not_unmount(self):
-        with mock.patch.object(nasberrypi, "active_mount_point", return_value="/media/foo"), \
+        with mock.patch.object(nasberrypi, "configured_storage_device", return_value=storage_fixture("/media/foo")), \
              mock.patch.object(nasberrypi.sys, "stdin", self.FakeTTY(tty=True)), \
              mock.patch("builtins.input", return_value="n"), \
              mock.patch.object(nasberrypi, "service_active", return_value=False), \
@@ -1606,21 +2234,21 @@ class NasberryTests(unittest.TestCase):
              mock.patch.object(nasberrypi, "write_state") as write_state:
             self.assertFalse(nasberrypi.unmount_storage())
         run.assert_not_called()
-        write_state.assert_called_once_with(True, False)
+        write_state.assert_called_once_with(storage_fixture("/media/foo"), False)
 
     def test_unmount_storage_external_mount_approval_unmounts(self):
         result = mock.Mock(returncode=0, stderr="")
-        with mock.patch.object(nasberrypi, "active_mount_point", return_value="/media/foo"), \
+        with mock.patch.object(nasberrypi, "configured_storage_device", side_effect=[storage_fixture("/media/foo"), storage_fixture("/media/foo"), storage_fixture()]), \
              mock.patch.object(nasberrypi.sys, "stdin", self.FakeTTY(tty=True)), \
              mock.patch("builtins.input", return_value="yes"), \
              mock.patch.object(nasberrypi, "service_active", return_value=False), \
-             mock.patch.object(nasberrypi, "device_mount_points", return_value=[]), \
              mock.patch.object(nasberrypi, "run", return_value=result) as run, \
              mock.patch.object(nasberrypi, "write_state") as write_state:
             self.assertTrue(nasberrypi.unmount_storage())
         run.assert_called_once_with(nasberrypi.sudo_cmd("umount", "/media/foo"))
-        write_state.assert_called_once_with(False, False)
+        write_state.assert_called_once_with(storage_fixture(), False)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT, fstype="exfat"))
     @mock.patch.object(nasberrypi, "samba_config_valid", return_value=(True, "ready"))
     @mock.patch.object(nasberrypi, "service_exists", return_value=True)
     @mock.patch.object(nasberrypi, "service_active", side_effect=[True, True])
@@ -1643,8 +2271,9 @@ class NasberryTests(unittest.TestCase):
             self.assertFalse(nasberrypi.mount_storage(repair_permissions=True, confirm_external_move=True))
         self.assertEqual(run.call_args_list[0].args[0], nasberrypi.sudo_cmd("umount", nasberrypi.MOUNT_POINT))
         self.assertEqual(run.call_args_list[1].args[0], nasberrypi.sudo_cmd("systemctl", "start", nasberrypi.SAMBA_SERVICE))
-        write_state.assert_called_with(True, True)
+        write_state.assert_called_with(storage_fixture(nasberrypi.MOUNT_POINT, fstype="exfat"), True)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT, fstype="exfat"))
     @mock.patch.object(nasberrypi, "samba_config_valid", return_value=(False, "invalid"))
     @mock.patch.object(nasberrypi, "service_exists", return_value=True)
     @mock.patch.object(nasberrypi, "service_active", side_effect=[True, False])
@@ -1663,8 +2292,9 @@ class NasberryTests(unittest.TestCase):
         with mock.patch("builtins.print"):
             self.assertFalse(nasberrypi.mount_storage(repair_permissions=True, confirm_external_move=True))
         run.assert_called_once_with(nasberrypi.sudo_cmd("umount", nasberrypi.MOUNT_POINT))
-        write_state.assert_called_with(True, False)
+        write_state.assert_called_with(storage_fixture(nasberrypi.MOUNT_POINT, fstype="exfat"), False)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "run")
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "is_mounted", return_value=True)
@@ -1674,14 +2304,14 @@ class NasberryTests(unittest.TestCase):
         with mock.patch("builtins.print"):
             self.assertFalse(nasberrypi.restore_share_after_failed_remount(True))
         run.assert_not_called()
-        write_state.assert_called_once_with(True, False)
+        write_state.assert_called_once_with(storage_fixture(nasberrypi.MOUNT_POINT), False)
 
     @mock.patch.object(nasberrypi, "service_active", side_effect=[True, False, False])
     @mock.patch.object(nasberrypi, "stop_share", return_value=True)
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "ensure_mount_point", return_value=True)
     @mock.patch.object(nasberrypi, "cleanup_other_mounts", return_value=True)
-    @mock.patch.object(nasberrypi, "device_mounted_at_nas", side_effect=[True, False, False])
+    @mock.patch.object(nasberrypi, "configured_storage_device", side_effect=[storage_fixture(nasberrypi.MOUNT_POINT, fstype="exfat")] * 2 + [storage_fixture(fstype="exfat"), storage_fixture(fstype="exfat")])
     @mock.patch.object(nasberrypi, "is_mounted", side_effect=[True, True, False, False])
     @mock.patch.object(nasberrypi, "device_exists", return_value=True)
     @mock.patch.object(nasberrypi, "storage_mount_options", return_value=["-o", "uid=1000,gid=1000,umask=0002"])
@@ -1702,8 +2332,9 @@ class NasberryTests(unittest.TestCase):
             nasberrypi.sudo_cmd("mount", "-o", "uid=1000,gid=1000,umask=0002", nasberrypi.DEVICE, nasberrypi.MOUNT_POINT),
         )
         self.assertEqual(len(run.call_args_list), 2)
-        write_state.assert_called_with(False, False)
+        write_state.assert_called_with(storage_fixture(fstype="exfat"), False)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT, fstype="exfat"))
     @mock.patch.object(nasberrypi, "service_active", return_value=False)
     @mock.patch.object(nasberrypi, "stop_share")
     @mock.patch.object(nasberrypi, "write_state")
@@ -1722,6 +2353,7 @@ class NasberryTests(unittest.TestCase):
         stop_share.assert_not_called()
         run.assert_called_once_with(nasberrypi.sudo_cmd("umount", nasberrypi.MOUNT_POINT))
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT, fstype="exfat"))
     @mock.patch.object(nasberrypi, "service_active", return_value=True)
     @mock.patch.object(nasberrypi, "stop_share", return_value=False)
     @mock.patch.object(nasberrypi, "restore_share_after_failed_remount")
@@ -2057,6 +2689,7 @@ class NasberryTests(unittest.TestCase):
         load_shares.assert_called_once_with()
         preflight.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "filesystem_uses_mount_permissions", return_value=False)
     @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True)
     def test_storage_layout_creates_and_protects_posix_folders(self, _nas_mount, _mount_permissions):
@@ -2072,6 +2705,7 @@ class NasberryTests(unittest.TestCase):
             self.assertEqual((Path(directory) / "Backups").stat().st_mode & 0o777, 0o700)
             self.assertEqual(private_file.read_text(), "preserve me")
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "filesystem_uses_mount_permissions", return_value=False)
     @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True)
     def test_storage_layout_rejects_symlink_without_touching_target(self, _nas_mount, _mount_permissions):
@@ -2082,6 +2716,7 @@ class NasberryTests(unittest.TestCase):
                 self.assertFalse(nasberrypi.ensure_storage_layout())
             self.assertEqual(list(Path(target).iterdir()), [])
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True)
     def test_folder_preparation_keeps_downstream_missing_user_defense(self, _nas_mount):
         with mock.patch.object(nasberrypi, "SHARE_USER", "deleteduser"), \
@@ -2103,12 +2738,14 @@ class NasberryTests(unittest.TestCase):
             self.assertIn("exfat", detail)
             self.assertIn("local-only", detail)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi, "is_mounted", return_value=True)
     @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=False)
     def test_ensure_share_folders_requires_configured_device_at_mount_point(self, _nas_mount, _is_mounted):
         with mock.patch.object(nasberrypi, "SHARE_USER", "kali"):
             self.assertFalse(nasberrypi.ensure_share_folders())
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True)
     @mock.patch.object(nasberrypi, "load_shares", side_effect=nasberrypi.ShareConfigError("invalid shares"))
     def test_ensure_share_folders_refuses_broken_share_config(self, load_shares, _nas_mount):
@@ -2119,6 +2756,7 @@ class NasberryTests(unittest.TestCase):
             self.assertFalse(nasberrypi.ensure_share_folders())
         load_shares.assert_called_once_with()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "filesystem_uses_mount_permissions", return_value=True)
     @mock.patch.object(nasberrypi, "is_mounted", return_value=True)
     @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True)
@@ -2134,6 +2772,7 @@ class NasberryTests(unittest.TestCase):
                 self.assertFalse(nasberrypi.ensure_share_folders())
 
     @mock.patch.object(nasberrypi, "is_mounted", return_value=False)
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     def test_public_folder_access_skips_check_while_storage_is_unmounted(self, _is_mounted):
         self.assertEqual(
             nasberrypi.public_folder_access_valid(),
@@ -2142,6 +2781,7 @@ class NasberryTests(unittest.TestCase):
 
     @mock.patch.object(nasberrypi, "is_mounted", return_value=True)
     @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True)
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     def test_public_folder_access_reports_configured_user_write_access(self, _nas_mount, _is_mounted):
         with tempfile.TemporaryDirectory() as directory:
             public = Path(directory) / "Public"
@@ -2182,6 +2822,7 @@ class NasberryTests(unittest.TestCase):
             with mock.patch.object(nasberrypi, "Path", side_effect=lambda value: smb_file if value == "/etc/samba/smb.conf" else Path(value)), mock.patch.object(nasberrypi, "MOUNT_POINT", str(mount_point)), mock.patch.object(nasberrypi.pwd, "getpwnam", return_value=mock.Mock()):
                 self.assertFalse(nasberrypi.setup_preflight({"path": str(device), "uuid": ""}, "kali"))
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi.os, "geteuid", return_value=0)
     @mock.patch.object(nasberrypi, "command_exists", return_value=True)
     @mock.patch.object(nasberrypi, "is_mounted", return_value=False)
@@ -2195,7 +2836,10 @@ class NasberryTests(unittest.TestCase):
             mount_point.mkdir()
             (mount_point / "unexpected-file").touch()
             with mock.patch.object(nasberrypi, "Path", side_effect=lambda value: smb_file if value == "/etc/samba/smb.conf" else Path(value)), mock.patch.object(nasberrypi, "MOUNT_POINT", str(mount_point)), mock.patch.object(nasberrypi.pwd, "getpwnam", return_value=mock.Mock()):
-                self.assertFalse(nasberrypi.setup_preflight({"path": str(device), "uuid": "uuid"}, "kali"))
+                with mock.patch.dict(os.environ, {"NASBERRY_DEVICE": str(device)}), mock.patch("builtins.print") as output:
+                    self.assertFalse(nasberrypi.setup_preflight(storage_fixture(path=str(device)), "kali"))
+            rendered = "\n".join(call.args[0] for call in output.call_args_list)
+            self.assertIn("unmounted mount point is not empty", rendered)
 
     def test_panel_adapts_to_small_terminal_width(self):
         rendered = nasberrypi.panel("STATUS", ["A long status message that must wrap cleanly"], width=24)
@@ -2207,11 +2851,13 @@ class NasberryTests(unittest.TestCase):
             nasberrypi.log("✔ Sharing online")
         self.assertIn("\033[1;32m✔ Sharing online\033[0m", output.call_args.args[0])
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     def test_doctor_groups_checks_and_emphasizes_result(self):
         with mock.patch.object(nasberrypi, "check", return_value=True), \
              mock.patch.object(nasberrypi, "device_exists", return_value=True), \
              mock.patch.object(nasberrypi, "storage_mount_state", return_value="safely_unmounted"), \
              mock.patch.object(nasberrypi, "active_mount_point", return_value=""), \
+             mock.patch.object(nasberrypi, "service_exists", return_value=True), \
              mock.patch.object(nasberrypi, "public_folder_access_valid", return_value=(True, "ready")), \
              mock.patch.object(nasberrypi, "protected_folder_status", return_value=(True, "protected")), \
              mock.patch.object(nasberrypi, "samba_config_valid", return_value=(True, "ready")), \
@@ -2226,6 +2872,7 @@ class NasberryTests(unittest.TestCase):
             self.assertIn(section, rendered)
         self.assertIn("✔ Result: 22/22 checks passed", rendered)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     def test_doctor_reports_broken_share_configuration_without_raising(self):
         checks = []
 
@@ -2254,6 +2901,7 @@ class NasberryTests(unittest.TestCase):
         self.assertIn("invalid JSON", share_check[2])
         self.assertIn(str(nasberrypi.SHARES_FILE), share_check[3])
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     def test_doctor_treats_zero_enabled_shares_as_valid_configuration(self):
         checks = []
 
@@ -2282,6 +2930,7 @@ class NasberryTests(unittest.TestCase):
         self.assertIn("0 enabled of 0 configured", share_check[2])
         self.assertIn("no Nasberry shares enabled", share_check[2])
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     def test_doctor_reports_missing_share_configuration_with_setup_guidance(self):
         checks = []
 
@@ -2345,6 +2994,8 @@ class NasberryTests(unittest.TestCase):
              mock.patch.object(nasberrypi, "check", return_value=True), \
              mock.patch.object(nasberrypi, "storage_mount_state", return_value="safely_unmounted"), \
              mock.patch.object(nasberrypi, "active_mount_point", return_value=""), \
+             mock.patch.object(nasberrypi, "configured_storage_device", return_value=storage_fixture()), \
+             mock.patch.object(nasberrypi, "service_exists", return_value=True), \
              mock.patch.object(nasberrypi, "public_folder_access_valid", return_value=(True, "ready")), \
              mock.patch.object(nasberrypi, "protected_folder_status", return_value=(True, "protected")), \
              mock.patch.object(nasberrypi, "samba_config_valid", return_value=(True, "ready")), \
@@ -2613,14 +3264,15 @@ class NasberryTests(unittest.TestCase):
         self.assertIn("❯  1   Start sharing files", rendered)
         self.assertIn("Q   Exit", rendered)
 
-    @mock.patch.object(nasberrypi, "is_mounted", return_value=False)
-    @mock.patch.object(nasberrypi, "device_mount_points", return_value=["/mnt/nasberry"])
+    @mock.patch.object(nasberrypi, "DEVICE", "/dev/nas-test")
+    @mock.patch.object(nasberrypi, "is_mounted", return_value=True)
+    @mock.patch.object(nasberrypi, "lsblk_devices", return_value=[storage_fixture("/mnt/nasberry")])
     def test_menu_mount_status_detects_configured_mount_point(self, _mounts, _mounted):
         with mock.patch.object(nasberrypi, "MOUNT_POINT", "/mnt/nasberry"):
             self.assertEqual(nasberrypi.menu_mount_status(), ("● mounted in NAS mode", "/mnt/nasberry"))
 
     @mock.patch.object(nasberrypi, "is_mounted", return_value=False)
-    @mock.patch.object(nasberrypi, "device_mount_points", return_value=["/media/user/storage"])
+    @mock.patch.object(nasberrypi, "configured_storage_device", return_value=storage_fixture("/media/user/storage"))
     def test_menu_mount_status_reports_mount_outside_nas_mode(self, _mounts, _mounted):
         with mock.patch.object(nasberrypi, "MOUNT_POINT", "/mnt/nasberry"):
             self.assertEqual(
@@ -2629,7 +3281,7 @@ class NasberryTests(unittest.TestCase):
             )
 
     @mock.patch.object(nasberrypi, "is_mounted", return_value=False)
-    @mock.patch.object(nasberrypi, "device_mount_points", return_value=[])
+    @mock.patch.object(nasberrypi, "configured_storage_device", return_value=storage_fixture())
     def test_menu_mount_status_marks_unmounted_path_as_configured(self, _mounts, _mounted):
         with mock.patch.object(nasberrypi, "MOUNT_POINT", "/mnt/nasberry"):
             self.assertEqual(
@@ -2638,11 +3290,13 @@ class NasberryTests(unittest.TestCase):
             )
 
     @mock.patch.object(nasberrypi, "is_mounted", return_value=True)
-    @mock.patch.object(nasberrypi, "device_mount_points", return_value=[])
-    def test_menu_mount_status_falls_back_when_device_detection_is_unavailable(self, _mounts, _mounted):
-        with mock.patch.object(nasberrypi, "MOUNT_POINT", "/mnt/nasberry"):
-            self.assertEqual(nasberrypi.menu_mount_status(), ("● mounted in NAS mode", "/mnt/nasberry"))
+    @mock.patch.object(nasberrypi, "lsblk_devices", return_value=[])
+    def test_menu_mount_status_does_not_guess_when_device_detection_is_unavailable(self, _devices, _mounted):
+        label, detail = nasberrypi.menu_mount_status()
+        self.assertIn("unknown", label)
+        self.assertIn("occupied", detail)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "disk_usage", return_value="10 GB free of 20 GB")
     @mock.patch.object(nasberrypi, "enabled_shares", return_value=[nasberrypi.default_share()])
     @mock.patch.object(nasberrypi, "service_active", return_value=True)
@@ -2657,6 +3311,7 @@ class NasberryTests(unittest.TestCase):
         self.assertIn("Share user   kali", rendered)
         self.assertIn("Multiple shared folders", rendered)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "disk_usage", return_value="10 GB free of 20 GB")
     @mock.patch.object(nasberrypi, "enabled_shares", side_effect=nasberrypi.ShareConfigError("invalid shares"))
     @mock.patch.object(nasberrypi, "service_active", return_value=True)
@@ -2667,6 +3322,7 @@ class NasberryTests(unittest.TestCase):
         self.assertIn("share config error", rendered)
         self.assertNotIn("1 enabled share(s)", rendered)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "disk_usage", return_value="10 GB free of 20 GB")
     @mock.patch.object(nasberrypi, "enabled_shares", return_value=[])
     @mock.patch.object(nasberrypi, "service_active", return_value=True)
@@ -2679,6 +3335,7 @@ class NasberryTests(unittest.TestCase):
         self.assertNotIn("sharing online", rendered)
         service_active.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi, "disk_usage", return_value="Not mounted")
     @mock.patch.object(nasberrypi, "enabled_shares", return_value=[nasberrypi.default_share()])
     @mock.patch.object(nasberrypi, "service_active", return_value=True)
@@ -3476,12 +4133,14 @@ class NasberryTests(unittest.TestCase):
             self.assertFalse(nasberrypi.state["running"])
         show_exit.assert_called_once_with()
 
-    def test_windows_credential_hint_shows_session_reset_command(self):
+    def test_windows_credential_hint_disconnects_only_the_affected_share(self):
         with mock.patch("builtins.print") as output:
             nasberrypi.print_windows_credential_hint()
         rendered = "\n".join(call.args[0] for call in output.call_args_list)
-        self.assertIn("net use * /delete /y", rendered)
-        self.assertIn("Public", rendered)
+        self.assertIn("disconnect only the affected share", rendered)
+        self.assertIn("reconnect to an enabled share", rendered)
+        self.assertNotIn("net use *", rendered)
+        self.assertNotIn("Public", rendered)
 
     def test_usable_address_only_accepts_non_local_ipv4(self):
         self.assertTrue(nasberrypi.usable_address("192.168.1.25"))
@@ -3552,6 +4211,7 @@ class NasberryTests(unittest.TestCase):
         restart.assert_not_called()
         write_state.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi, "restart_samba_service")
     @mock.patch.object(nasberrypi, "configure_samba_share")
     @mock.patch.object(nasberrypi, "ensure_share_folders")
@@ -3577,6 +4237,7 @@ class NasberryTests(unittest.TestCase):
         configure.assert_not_called()
         restart.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi, "restart_samba_service")
     @mock.patch.object(nasberrypi, "configure_samba_share")
     @mock.patch.object(nasberrypi, "ensure_share_folders")
@@ -3600,6 +4261,7 @@ class NasberryTests(unittest.TestCase):
         configure.assert_not_called()
         restart.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi, "restart_samba_service")
     @mock.patch.object(nasberrypi, "configure_samba_share")
     @mock.patch.object(nasberrypi, "ensure_share_folders")
@@ -3632,6 +4294,9 @@ class NasberryTests(unittest.TestCase):
             with mock.patch.object(nasberrypi, "SHARE_USER", "kali"), \
                  mock.patch.object(nasberrypi, "SHARES_FILE", shares_file), \
                  mock.patch.object(nasberrypi, "Path", side_effect=lambda value: smb_file if value == "/etc/samba/smb.conf" else Path(value)), \
+                 mock.patch.object(nasberrypi, "configured_storage_device", side_effect=[
+                     storage_fixture(), storage_fixture(nasberrypi.MOUNT_POINT)
+                 ]), \
                  mock.patch.object(nasberrypi, "share_user_preflight", return_value=True), \
                  mock.patch.object(nasberrypi, "samba_config_preflight", return_value=True), \
                  mock.patch.object(nasberrypi, "mount_storage", return_value=True) as mount_storage, \
@@ -3642,8 +4307,9 @@ class NasberryTests(unittest.TestCase):
                  mock.patch("builtins.print"):
                 self.assertTrue(nasberrypi.repair_samba_share())
             self.assertEqual(json.loads(shares_file.read_text()), {"shares": [nasberrypi.default_share()]})
-        mount_storage.assert_called_once_with(repair_permissions=True, confirm_external_move=True)
+        mount_storage.assert_called_once_with(repair_permissions=True, confirm_external_move=True, expected_device=storage_fixture())
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi.os, "geteuid", return_value=0)
     def test_repair_samba_migration_save_failure_blocks_storage_and_samba(self, _geteuid):
         with tempfile.TemporaryDirectory() as directory:
@@ -3676,6 +4342,7 @@ class NasberryTests(unittest.TestCase):
         configure.assert_not_called()
         restart.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi.os, "geteuid", return_value=0)
     def test_repair_samba_ambiguous_legacy_evidence_blocks_storage_and_samba(self, _geteuid):
         with tempfile.TemporaryDirectory() as directory:
@@ -3711,6 +4378,7 @@ class NasberryTests(unittest.TestCase):
         configure.assert_not_called()
         restart.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi.os, "geteuid", return_value=0)
     def test_repair_samba_custom_legacy_share_evidence_blocks_storage_and_samba(self, _geteuid):
         with tempfile.TemporaryDirectory() as directory:
@@ -3746,6 +4414,7 @@ class NasberryTests(unittest.TestCase):
         configure.assert_not_called()
         restart.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "is_mounted", return_value=True)
     @mock.patch.object(nasberrypi, "service_active", return_value=True)
@@ -3754,8 +4423,9 @@ class NasberryTests(unittest.TestCase):
     def test_restart_samba_service_synchronizes_active_state(self, run, _exists, _active, _mounted, write_state):
         self.assertTrue(nasberrypi.restart_samba_service())
         run.assert_called_once_with(nasberrypi.sudo_cmd("systemctl", "restart", nasberrypi.SAMBA_SERVICE))
-        write_state.assert_called_once_with(True, True)
+        write_state.assert_called_once_with(storage_fixture(nasberrypi.MOUNT_POINT), True)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "is_mounted", return_value=True)
     @mock.patch.object(nasberrypi, "service_active", return_value=False)
@@ -3764,7 +4434,7 @@ class NasberryTests(unittest.TestCase):
     def test_restart_samba_service_synchronizes_failed_state(self, _run, _exists, _active, _mounted, write_state):
         with mock.patch("builtins.print"):
             self.assertFalse(nasberrypi.restart_samba_service())
-        write_state.assert_called_once_with(True, False)
+        write_state.assert_called_once_with(storage_fixture(nasberrypi.MOUNT_POINT), False)
 
     @mock.patch.object(nasberrypi.os, "geteuid", return_value=0)
     def test_repair_samba_share_mounts_repairs_and_restarts(self, _geteuid):
@@ -3777,6 +4447,9 @@ class NasberryTests(unittest.TestCase):
             return _inner
 
         with mock.patch.object(nasberrypi, "SHARE_USER", "kali"), \
+             mock.patch.object(nasberrypi, "configured_storage_device", side_effect=[
+                 storage_fixture(), storage_fixture(nasberrypi.MOUNT_POINT)
+             ]), \
              mock.patch.object(nasberrypi, "share_user_preflight", side_effect=step("user_preflight")) as user_preflight, \
              mock.patch.object(nasberrypi, "migrate_missing_legacy_shares_file", side_effect=step("migrate_shares")) as migrate_shares, \
              mock.patch.object(nasberrypi, "share_config_preflight", side_effect=step("share_preflight")) as share_preflight, \
@@ -3792,12 +4465,13 @@ class NasberryTests(unittest.TestCase):
         migrate_shares.assert_called_once_with()
         share_preflight.assert_called_once_with()
         samba_preflight.assert_called_once_with()
-        mount_storage.assert_called_once_with(repair_permissions=True, confirm_external_move=True)
-        ensure_layout.assert_called_once_with()
-        ensure_shares.assert_called_once_with()
+        mount_storage.assert_called_once_with(repair_permissions=True, confirm_external_move=True, expected_device=storage_fixture())
+        ensure_layout.assert_called_once_with(expected_device=storage_fixture())
+        ensure_shares.assert_called_once_with(expected_device=storage_fixture())
         configure.assert_called_once_with()
-        restart.assert_called_once_with()
+        restart.assert_called_once_with(expected_device=storage_fixture())
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi, "service_active", return_value=False)
     @mock.patch.object(nasberrypi, "restart_samba_service")
     @mock.patch.object(nasberrypi, "configure_samba_share")
@@ -3830,6 +4504,9 @@ class NasberryTests(unittest.TestCase):
         self, _geteuid, _mount_storage, _ensure_layout, _preflight, _ensure_shares, configure, restart, _active
     ):
         with mock.patch.object(nasberrypi, "SHARE_USER", "kali"), \
+             mock.patch.object(nasberrypi, "configured_storage_device", side_effect=[
+                 storage_fixture(), storage_fixture(nasberrypi.MOUNT_POINT)
+             ]), \
              mock.patch.object(nasberrypi, "share_user_preflight", return_value=True), \
              mock.patch.object(nasberrypi, "migrate_missing_legacy_shares_file", return_value=True), \
              mock.patch.object(nasberrypi, "share_config_preflight", return_value=True), \
@@ -3838,6 +4515,7 @@ class NasberryTests(unittest.TestCase):
         configure.assert_called_once_with()
         restart.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     @mock.patch.object(nasberrypi, "restart_samba_service")
     @mock.patch.object(nasberrypi, "configure_samba_share")
     @mock.patch.object(nasberrypi, "ensure_share_folders")
@@ -3854,7 +4532,7 @@ class NasberryTests(unittest.TestCase):
              mock.patch.object(nasberrypi, "share_config_preflight", return_value=True), \
              mock.patch("builtins.print"):
             self.assertFalse(nasberrypi.repair_samba_share())
-        mount_storage.assert_called_once_with(repair_permissions=True, confirm_external_move=True)
+        mount_storage.assert_called_once_with(repair_permissions=True, confirm_external_move=True, expected_device=storage_fixture())
         ensure_layout.assert_not_called()
         ensure_shares.assert_not_called()
         configure.assert_not_called()
@@ -3863,19 +4541,17 @@ class NasberryTests(unittest.TestCase):
     @mock.patch.object(nasberrypi, "service_active", return_value=False)
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "ensure_mount_point", return_value=True)
-    @mock.patch.object(nasberrypi, "device_mount_points", return_value=[])
+    @mock.patch.object(nasberrypi, "configured_storage_device", side_effect=[storage_fixture("/media/foo")] * 2 + [storage_fixture()] * 2 + [storage_fixture(nasberrypi.MOUNT_POINT)])
     @mock.patch.object(nasberrypi, "is_mounted", return_value=False)
     @mock.patch.object(nasberrypi, "device_exists", return_value=True)
-    @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True)
     @mock.patch.object(nasberrypi, "storage_mount_options", return_value=[])
     @mock.patch.object(nasberrypi, "time")
     @mock.patch.object(nasberrypi, "run")
     def test_repair_mount_after_external_move_approval_continues_to_mount_point(
-        self, run, _time, _options, _nas_mount, _device, _mounted, _mounts, _ensure, _write_state, _service_active
+        self, run, _time, _options, _device, _mounted, _mounts, _ensure, _write_state, _service_active
     ):
         run.return_value.returncode = 0
-        with mock.patch.object(nasberrypi.sys, "stdin", self.FakeTTY("y\n", tty=True)), \
-             mock.patch.object(nasberrypi, "device_mount_points", side_effect=[["/media/foo"], [], [nasberrypi.MOUNT_POINT]]):
+        with mock.patch.object(nasberrypi.sys, "stdin", self.FakeTTY("y\n", tty=True)):
             self.assertTrue(nasberrypi.mount_storage(repair_permissions=True, confirm_external_move=True))
         self.assertEqual(run.call_args_list[0].args[0], nasberrypi.sudo_cmd("umount", "/media/foo"))
         self.assertEqual(run.call_args_list[1].args[0], nasberrypi.sudo_cmd("mount", nasberrypi.DEVICE, nasberrypi.MOUNT_POINT))
@@ -3885,7 +4561,7 @@ class NasberryTests(unittest.TestCase):
     @mock.patch.object(nasberrypi, "write_state")
     @mock.patch.object(nasberrypi, "ensure_mount_point", return_value=True)
     @mock.patch.object(nasberrypi, "cleanup_other_mounts", return_value=True)
-    @mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True)
+    @mock.patch.object(nasberrypi, "configured_storage_device", side_effect=[storage_fixture(nasberrypi.MOUNT_POINT, fstype="exfat")] * 2 + [storage_fixture(fstype="exfat"), storage_fixture(nasberrypi.MOUNT_POINT, fstype="exfat")])
     @mock.patch.object(nasberrypi, "is_mounted", side_effect=[True, True, False])
     @mock.patch.object(nasberrypi, "storage_mount_options", return_value=["-o", "uid=1000,gid=1000,umask=0002"])
     @mock.patch.object(nasberrypi, "device_exists", return_value=True)
@@ -3895,9 +4571,8 @@ class NasberryTests(unittest.TestCase):
         self, run, _time, _device, _options, _mounted, _nas_mount, cleanup, _ensure, _write_state, stop_share, _active
     ):
         run.return_value.returncode = 0
-        with mock.patch.object(nasberrypi, "device_mounted_at_nas", return_value=True):
-            self.assertTrue(nasberrypi.mount_storage(repair_permissions=True, confirm_external_move=True))
-        cleanup.assert_called_once_with(confirm=True)
+        self.assertTrue(nasberrypi.mount_storage(repair_permissions=True, confirm_external_move=True))
+        cleanup.assert_called_once_with(confirm=True, device=storage_fixture(nasberrypi.MOUNT_POINT, fstype="exfat"))
         stop_share.assert_called_once_with()
         self.assertEqual(run.call_args_list[0].args[0], nasberrypi.sudo_cmd("umount", nasberrypi.MOUNT_POINT))
         self.assertEqual(
@@ -3905,6 +4580,7 @@ class NasberryTests(unittest.TestCase):
             nasberrypi.sudo_cmd("mount", "-o", "uid=1000,gid=1000,umask=0002", nasberrypi.DEVICE, nasberrypi.MOUNT_POINT),
         )
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     @mock.patch.object(nasberrypi, "run")
     @mock.patch.object(nasberrypi, "samba_config_valid")
     @mock.patch.object(nasberrypi, "ensure_public_folder", return_value=False)
@@ -3957,6 +4633,7 @@ class NasberryTests(unittest.TestCase):
         run.assert_not_called()
         write_state.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     def test_start_share_existing_linux_user_allows_normal_path(self):
         with mock.patch.object(nasberrypi, "SHARE_USER", "kali"), \
              mock.patch.object(nasberrypi, "enabled_shares", return_value=[nasberrypi.default_share()]), \
@@ -3970,7 +4647,7 @@ class NasberryTests(unittest.TestCase):
              mock.patch("builtins.print"):
             self.assertFalse(nasberrypi.start_share())
         mount_storage.assert_not_called()
-        ensure_public.assert_called_once_with()
+        ensure_public.assert_called_once_with(expected_device=storage_fixture(nasberrypi.MOUNT_POINT))
         run.assert_not_called()
 
     def test_status_reports_missing_config_without_using_defaults(self):
@@ -3985,6 +4662,7 @@ class NasberryTests(unittest.TestCase):
         self.assertIn("Configuration : missing", rendered)
         self.assertNotIn(nasberrypi.DEFAULTS["device"], rendered)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     def test_status_zero_enabled_does_not_claim_sharing_online(self):
         with mock.patch.object(nasberrypi, "enabled_shares", return_value=[]), \
              mock.patch.object(nasberrypi, "service_active", return_value=True) as service_active, \
@@ -4002,6 +4680,7 @@ class NasberryTests(unittest.TestCase):
         service_active.assert_not_called()
         connection_info.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture())
     def test_status_reports_offline_and_suppresses_connection_info_when_smbd_active_but_storage_unmounted(self):
         with mock.patch.object(nasberrypi, "enabled_shares", return_value=[nasberrypi.default_share()]), \
              mock.patch.object(nasberrypi, "service_active", return_value=True), \
@@ -4020,6 +4699,7 @@ class NasberryTests(unittest.TestCase):
         self.assertNotIn("sharing online", rendered)
         connection_info.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     def test_status_reports_offline_when_storage_mounted_but_smbd_inactive(self):
         with mock.patch.object(nasberrypi, "enabled_shares", return_value=[nasberrypi.default_share()]), \
              mock.patch.object(nasberrypi, "service_active", return_value=False), \
@@ -4036,6 +4716,7 @@ class NasberryTests(unittest.TestCase):
         self.assertIn("Enabled shares : 1", rendered)
         connection_info.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda *args, **kwargs: storage_fixture(nasberrypi.MOUNT_POINT))
     def test_status_enabled_active_preserves_online_output(self):
         with mock.patch.object(nasberrypi, "enabled_shares", return_value=[nasberrypi.default_share()]), \
              mock.patch.object(nasberrypi, "service_active", return_value=True), \
@@ -4050,7 +4731,7 @@ class NasberryTests(unittest.TestCase):
         rendered = "\n".join(call.args[0] for call in output.call_args_list)
         self.assertIn("File sharing   : sharing online", rendered)
         self.assertIn("Enabled shares : 1", rendered)
-        connection_info.assert_called_once_with()
+        connection_info.assert_called_once_with([nasberrypi.default_share()])
 
     def test_storage_info_reports_invalid_config_without_using_defaults(self):
         with mock.patch.object(nasberrypi, "CONFIG_STATUS", "invalid"), \
@@ -4347,6 +5028,9 @@ class NasberryTests(unittest.TestCase):
         save_config.assert_not_called()
         mount_storage.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda: storage_fixture(
+        nasberrypi.MOUNT_POINT, path="/dev/sdz1", uuid="abc-123"
+    ))
     @mock.patch.object(nasberrypi.os, "geteuid", return_value=0)
     def test_successful_first_time_setup_publishes_valid_config_state(self, _geteuid):
         selected = {"path": "/dev/sdz1", "uuid": "abc-123", "fstype": "ext4"}
@@ -4380,8 +5064,11 @@ class NasberryTests(unittest.TestCase):
                 self.assertEqual(nasberrypi.MOUNT_POINT, "/srv/nasberry-test")
                 self.assertEqual(nasberrypi.settings["share_user"], "sparkles")
                 self.assertIn("Public", shares_file.read_text())
-        mount_storage.assert_called_once_with(repair_permissions=True, confirm_external_move=False)
+        mount_storage.assert_called_once_with(repair_permissions=True, confirm_external_move=False, expected_device=selected)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda: storage_fixture(
+        nasberrypi.MOUNT_POINT, path="/dev/sdz1", uuid="abc-123"
+    ))
     @mock.patch.object(nasberrypi.os, "geteuid", return_value=0)
     def test_setup_preserves_existing_valid_custom_shares(self, _geteuid):
         selected = {"path": "/dev/sdz1", "uuid": "abc-123", "fstype": "ext4"}
@@ -4409,8 +5096,11 @@ class NasberryTests(unittest.TestCase):
                  mock.patch("builtins.print"):
                 self.assertTrue(nasberrypi.setup(non_interactive=True, skip_pin=True, share_user_arg="sparkles"))
             self.assertEqual(shares_file.read_text(), custom)
-        mount_storage.assert_called_once_with(repair_permissions=True, confirm_external_move=False)
+        mount_storage.assert_called_once_with(repair_permissions=True, confirm_external_move=False, expected_device=selected)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda: storage_fixture(
+        nasberrypi.MOUNT_POINT, path="/dev/sdz1", uuid="abc-123"
+    ))
     @mock.patch.object(nasberrypi.os, "geteuid", return_value=0)
     def test_successful_interactive_setup_suppresses_public_hint_when_zero_enabled(self, _geteuid):
         selected = {"path": "/dev/sdz1", "uuid": "abc-123", "fstype": "ext4"}
@@ -4445,6 +5135,9 @@ class NasberryTests(unittest.TestCase):
             self.assertTrue(nasberrypi.setup(non_interactive=False, skip_pin=False))
         hint.assert_not_called()
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda: storage_fixture(
+        nasberrypi.MOUNT_POINT, path="/dev/sdz1", uuid="abc-123"
+    ))
     @mock.patch.object(nasberrypi.os, "geteuid", return_value=0)
     def test_successful_setup_does_not_raise_when_connection_hint_share_check_fails(self, _geteuid):
         selected = {"path": "/dev/sdz1", "uuid": "abc-123", "fstype": "ext4"}
@@ -4482,6 +5175,9 @@ class NasberryTests(unittest.TestCase):
         self.assertIn("Connection help unavailable", rendered)
         self.assertIn("changed after setup", rendered)
 
+    @mock.patch.object(nasberrypi, "configured_storage_device", new=lambda: storage_fixture(
+        nasberrypi.MOUNT_POINT, path="/dev/sdz1", uuid="abc-123"
+    ))
     @mock.patch.object(nasberrypi.os, "geteuid", return_value=0)
     def test_setup_bootstraps_missing_shares_then_validates_before_mounting(self, _geteuid):
         selected = {"path": "/dev/sdz1", "uuid": "abc-123", "fstype": "ext4"}
