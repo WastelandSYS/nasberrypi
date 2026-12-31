@@ -10,13 +10,107 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 log() { printf '%s\n' "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
+# Every existing component must be a real directory. For install and launcher
+# paths their owners must control edits to those directories.
+check_directory_path() {
+    local path="$1" allow_missing="$2" owned="$3" part current="" uid mode
+    [[ "$path" = /* && "$path" != / && "$path" != */ && "$path" != *//* && "$path" != *[[:cntrl:]]* ]] ||
+        die "Refusing unsafe directory path: $path"
+    local -a parts
+    IFS=/ read -r -a parts <<< "${path#/}"
+    for part in "${parts[@]}"; do
+        [[ "$part" != . && "$part" != .. ]] || die "Refusing noncanonical directory path: $path"
+    done
+    for part in "${parts[@]}"; do
+        current="$current/$part"
+        [ ! -L "$current" ] || die "Refusing symbolic link in directory path: $current"
+        if [ ! -e "$current" ]; then
+            "$allow_missing" && return 0
+            die "Required directory does not exist: $current"
+        fi
+        [ -d "$current" ] || die "Refusing non-directory: $current"
+        if "$owned"; then
+            read -r uid mode < <(stat -c '%u %a' -- "$current") || die "Could not verify directory: $current"
+            [[ "$uid" = "$EUID" && "$mode" =~ ^[0-7]+$ ]] && (( (8#$mode & 022) == 0 )) ||
+                die "Refusing unowned or writable-by-others directory: $current"
+        fi
+    done
+}
+
+check_command_link() {
+    local link_path="$1" target
+    check_directory_path "${link_path%/*}" false true
+    if [ -e "$link_path" ] || [ -L "$link_path" ]; then
+        [ -L "$link_path" ] && target="$(readlink -n -- "$link_path" && printf .)" &&
+            [ "$target" = "$APP_PATH." ] || die "Refusing existing command: $link_path"
+    fi
+}
+
+check_application_file() {
+    local path="$1" uid mode links
+    [ ! -L "$path" ] || die "Refusing symbolic link at application destination: $path"
+    if [ -e "$path" ]; then
+        [ -f "$path" ] || die "Refusing non-file application destination: $path"
+        read -r uid mode links < <(stat -c '%u %a %h' -- "$path") ||
+            die "Could not verify application destination: $path"
+        [[ "$uid" = "$EUID" && "$mode" =~ ^[0-7]+$ && "$links" = 1 ]] &&
+            (( (8#$mode & 022) == 0 )) || die "Refusing unsafe application destination: $path"
+    fi
+}
+
+installer_preflight() {
+    check_command_link "$BIN_PATH"
+    check_command_link "$SYSTEM_BIN_PATH"
+    check_directory_path "${INSTALL_DIR%/*}" false true
+    check_directory_path "$INSTALL_DIR" true true
+    check_application_file "$APP_PATH"
+    check_application_file "$INSTALL_DIR/uninstall.sh"
+    check_directory_path "$MOUNT_POINT" true false
+    if [ ! -e "$MOUNT_POINT" ]; then
+        # Only create a leaf under an existing, trusted parent.
+        check_directory_path "${MOUNT_POINT%/*}" false true
+    fi
+}
+
 install_command_link() {
     local link_path="$1"
-    if [ -e "$link_path" ] || [ -L "$link_path" ]; then
-        [ -L "$link_path" ] && [ "$(readlink -f "$link_path")" = "$APP_PATH" ] ||
-            die "Refusing to replace existing command: $link_path"
+    check_command_link "$link_path"
+    if [ ! -L "$link_path" ]; then
+        ln -sT -- "$APP_PATH" "$link_path" || die "Could not create command without overwriting: $link_path"
     fi
-    ln -sfn "$APP_PATH" "$link_path"
+}
+
+install_application_file() (
+    local source="$1" destination="$2" staged replacing=false
+    staged="$(mktemp -- "$INSTALL_DIR/.nasberry-install.XXXXXXXX")"
+    trap 'rm -f -- "$staged"' EXIT
+    install -m 755 -- "$source" "$staged"
+    if [ -e "$destination" ]; then
+        replacing=true
+    fi
+    installer_preflight
+    if "$replacing"; then
+        mv -fT -- "$staged" "$destination"
+    else
+        mv -nT -- "$staged" "$destination"
+        [ ! -e "$staged" ] || die "Application destination appeared during install: $destination"
+    fi
+)
+
+publish_installation() {
+    installer_preflight
+    if [ ! -d "$INSTALL_DIR" ]; then
+        mkdir -m 755 -- "$INSTALL_DIR"
+    fi
+    if [ ! -d "$MOUNT_POINT" ]; then
+        mkdir -m 755 -- "$MOUNT_POINT"
+    fi
+    install_application_file "$SCRIPT_DIR/nasberrypi.py" "$APP_PATH"
+    install_application_file "$SCRIPT_DIR/uninstall.sh" "$INSTALL_DIR/uninstall.sh"
+    install_command_link "$BIN_PATH"
+    # sudo's secure_path commonly omits /usr/local/bin, including on some Kali
+    # installations. Retain both the conventional and compatibility links.
+    install_command_link "$SYSTEM_BIN_PATH"
 }
 
 [ "$EUID" -eq 0 ] || die "Run this installer as root: sudo ./install.sh"
@@ -35,6 +129,8 @@ command -v apt-get >/dev/null || die "This installer currently supports Debian, 
 [ -f "$SCRIPT_DIR/nasberrypi.py" ] || die "nasberrypi.py was not found beside install.sh"
 [ -f "$SCRIPT_DIR/uninstall.sh" ] || die "uninstall.sh was not found beside install.sh"
 
+installer_preflight
+
 log "Installing Nasberry dependencies..."
 apt-get update
 apt-get install -y python3 samba cifs-utils util-linux iproute2
@@ -44,13 +140,7 @@ for required_command in python3 smbd testparm smbpasswd pdbedit mount mountpoint
 done
 python3 "$SCRIPT_DIR/nasberrypi.py" --version >/dev/null || die "nasberrypi.py failed its pre-installation version check."
 
-install -d -m 755 "$INSTALL_DIR" "$MOUNT_POINT"
-install -m 755 "$SCRIPT_DIR/nasberrypi.py" "$APP_PATH"
-install -m 755 "$SCRIPT_DIR/uninstall.sh" "$INSTALL_DIR/uninstall.sh"
-install_command_link "$BIN_PATH"
-# sudo's secure_path commonly omits /usr/local/bin, including on some Kali
-# installations. Keep the conventional link and add a /usr/bin compatibility link.
-install_command_link "$SYSTEM_BIN_PATH"
+publish_installation
 hash -r
 
 log ""

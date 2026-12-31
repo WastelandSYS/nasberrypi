@@ -63,6 +63,16 @@ Turn a Raspberry Pi and a USB storage device into a personal network-attached st
 
 Each state is designed to provide visibility into the current status of your NAS while keeping storage management simple and predictable.
 
+Eject checks the containing drive as well as the selected volume. If another partition or holder is active,
+or physical eject is unverified, leave the drive connected. Nasberry does not unmount sibling partitions or
+disable swap. Keep the drive connected if Samba is active or its shutdown cannot be verified.
+
+In the state file, `MOUNTED` describes the selected volume, `EJECT_STATE` describes physical drive evidence,
+and `SHARED` describes Samba daemon activity. `DISCONNECT_STATE` combines both checks. Only `clear` means
+the volume was unmounted, the drive had no observed activity, and Samba was confirmed inactive or absent.
+`blocked` means activity was observed and `unknown` means clearance could not be verified.
+Recheck before disconnecting if anything changes.
+
 ---
 
 # SCREENSHOTS
@@ -74,7 +84,7 @@ sudo nasberry
 ```
 
 <p align="center">
-<img width="702" height="484" alt="NasberrypiMainMenuV0 4 0~" src="https://github.com/user-attachments/assets/4973e340-99a8-44aa-b33d-01b0e97ecccc" />
+<img width="766" height="487" alt="NasberryPi v0.4.1 Main Dashboard" src="screenshots/NasberryPi-MainMenu.png" />
 </p>
 
 ---
@@ -102,7 +112,7 @@ sudo nasberry doctor
 ```
 
 <p align="center">
-<img width="747" height="795" alt="NasberrypiDiagnosticsV0 4 0~" src="https://github.com/user-attachments/assets/7d3c05c8-6163-4e78-86c1-87c90de03eec" />
+<img width="694" height="810" alt="NasberryPi v0.4.1 Diagnostics (storage unmounted)" src="screenshots/NasberryPi-Diagnostics.png" />
 </p>
 
 ---
@@ -158,7 +168,7 @@ sudo nasberry repair-samba
 sudo nasberry doctor
 ```
 
-Rerunning `install.sh` replaces Nasberry application files and command links. It preserves `/etc/nasberry/config.ini`, preserves `/etc/nasberry/shares.json`, does not delete storage data, and does not replace your entire Samba configuration.
+Rerunning `install.sh` replaces Nasberry application files and keeps valid command links. It checks for launcher and application-path conflicts before installing dependencies and leaves existing mount-point permissions unchanged. It preserves `/etc/nasberry/config.ini`, preserves `/etc/nasberry/shares.json`, does not delete storage data, and does not replace your entire Samba configuration.
 
 `sudo nasberry repair-samba` updates or migrates recognized Nasberry-owned Samba settings through Nasberry's backup-safe, candidate-validated writer. If `/etc/nasberry/shares.json` is genuinely missing, repair can reconstruct it only when historical Nasberry evidence proves the old installation used the default `Public` share layout. Ambiguous or custom legacy share state is refused instead of guessed; restore `/etc/nasberry/shares.json` from backup or run `sudo nasberry setup`.
 
@@ -179,7 +189,7 @@ Preview an uninstall without changing the system:
 sudo ./uninstall.sh --dry-run
 ```
 
-Use `--purge` to also remove `/etc/nasberry` and recognized Nasberry-owned Samba settings. Purge creates a Samba backup such as `/etc/samba/smb.conf.nasberry-uninstall.<timestamp>.bak`, validates the cleanup candidate before replacement, and preserves unrelated Samba configuration. Storage data is never deleted.
+Use `--purge` to remove recognized Nasberry Samba settings and eligible `config.ini`, `shares.json` and `applied-shares.json` files from `/etc/nasberry`. Purge preserves unknown files, links, subdirectories, and backups. It removes the configuration directory only when empty and refuses when it cannot verify that the configuration and storage paths are separate and the configuration tree is unmounted. It validates a Samba candidate before replacing the live file and preserves unrelated Samba configuration. Storage data is never deleted.
 
 Use `--remove-mount-point` to remove the mount-point directory only when it is unmounted and empty. Run `sudo ./uninstall.sh --help` for all options.
 
@@ -200,6 +210,10 @@ sudo nasberry
 ### 3. Run Storage Setup
 
 Use the setup wizard to configure your storage device and mount point.
+
+Setup excludes drives backing system volumes. Unattended Setup requires one verified eligible
+drive and will refuse to move an external mount. Interactive Setup shows the selected drive,
+its UUID, mount locations and NAS target before asking for consent.
 
 ### 4. Configure Share Access
 
@@ -233,7 +247,15 @@ smb://hostname/Public
 sudo nasberry shares
 ```
 
-All managed shares may be disabled. In that state Nasberry exports no managed shared folders, and `sudo nasberry online` or Start Share will refuse to report normal Nasberry sharing online until at least one share is enabled. Re-enable or create a share with `sudo nasberry shares`.
+Changes in Manage Shares are saved as desired settings. Choose **Apply Samba configuration** to validate the policy and restart Samba. Quitting or a failed Apply can leave previous access in effect, including after disabling, removing, or making a share read-only. All shares may be disabled. Once the empty policy is verified and applied, Nasberry reports no managed shares enabled. Use `sudo nasberry shares` to enable or create one.
+
+Nasberry keeps private activation evidence in `applied-shares.json` beside `shares.json`. Status and connection hints distinguish verified applied settings from pending or unverified settings and show the Samba daemon separately. An already-running daemon alone does not establish that it loaded the saved policy. After upgrading from an installation without evidence, use Apply or `sudo nasberry repair-samba`. Verified activation does not measure client connectivity or authentication.
+
+Disabled share folders are left untouched. Managed share paths must use real directories on the
+selected NAS filesystem. Share aliases, nested mounts, overlapping shares with conflicting read/write
+settings, and shares under the reserved `Private` and `Backups` directories are refused. Correct unsafe
+entries in `/etc/nasberry/shares.json` before applying or retrying Setup. exFAT, FAT and NTFS use
+mount-wide permissions and cannot provide the same per-folder Unix permissions as ext4.
 
 Android:
 
@@ -311,6 +333,12 @@ This reports the configured storage device, whether it is present, its filesyste
 
 If `nasberry mount` finds the configured drive mounted elsewhere, interactive use shows the current and configured Nasberry mount points and asks before moving the drive into NAS mode. Press Enter or answer `n` to leave the existing mount untouched.
 
+Before a new NAS mount, Nasberry requires Samba to be confirmed stopped. If Samba was
+running, use Start Sharing after the mount. Setup and Repair validate the generated
+configuration before starting Samba. Nasberry uses Samba's effective settings to check
+managed share access and refuses unmanaged name collisions or settings that prevent it
+from verifying ownership. These checks cannot confirm client connectivity.
+
 When `safe_mode_on_start=true`, automatic Safe Mode enforcement runs before entering the interactive dashboard with bare `sudo nasberry`. Explicit commands such as `status`, `doctor`, `online`, `setup`, `repair-samba`, and `shares` do not receive surprise startup Safe Mode enforcement. Use `sudo nasberry safe-mode --yes` to explicitly stop and disable configured sharing services once.
 
 ---
@@ -354,23 +382,16 @@ Notes:
 
 # RECOVERY
 
-Nasberry validates a candidate Samba configuration before replacing the live configuration and saves the previous configuration as `/etc/samba/smb.conf.nasberry.<timestamp>.bak`. Purge/uninstall Samba cleanup uses backups named `/etc/samba/smb.conf.nasberry-uninstall.<timestamp>.bak`.
+Nasberry saves a private backup before atomically installing a validated Samba candidate. Backups are named `smb.conf.nasberry.*.bak` for configuration updates and `smb.conf.nasberry-uninstall.*.bak` for purge, alongside `smb.conf`. Nasberry serializes its own writers and checks for outside edits before publishing or restoring. An external edit can still race the final check.
 
 To inspect available backups:
 
 ```bash
-sudo ls -1 /etc/samba/smb.conf.nasberry.*.bak
+sudo find /etc/samba -maxdepth 1 -type f -name 'smb.conf.nasberry*.bak'
 ```
 
-Before restoring a backup, validate it with `testparm`. Take Nasberry offline first, copy the selected backup to `/etc/samba/smb.conf`, validate the restored file, and restart Samba:
+A backup may predate unrelated Samba edits. Inspect and compare the files before deciding what to recover. For Nasberry's managed settings, prefer `sudo nasberry repair-samba`, which validates a staged candidate and preserves unrelated configuration. If an administrator needs to restore other settings manually, first reconcile newer edits, validate a candidate staged alongside `smb.conf`, and replace the live file atomically only after checking that it has not changed. Verify the result before restarting Samba.
 
-```bash
-sudo nasberry offline
-sudo testparm -s /etc/samba/smb.conf.nasberry.<timestamp>.bak
-sudo cp /etc/samba/smb.conf.nasberry.<timestamp>.bak /etc/samba/smb.conf
-sudo testparm -s /etc/samba/smb.conf
-sudo systemctl restart smbd
-```
 
 Nasberry's system configuration is stored at `/etc/nasberry/config.ini`, and managed shared folders are stored at `/etc/nasberry/shares.json`. Run `sudo nasberry doctor` for diagnostics, `sudo nasberry shares` to manage folders, or `sudo nasberry repair-samba` to recreate and validate the managed Samba section.
 
